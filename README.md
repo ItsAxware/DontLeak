@@ -17,6 +17,9 @@ npx -y dont-leak-mcp doctor
 
 # 3. Open the local Web Dashboard on http://localhost:3000
 npx -y dont-leak-mcp dashboard
+
+# 4. Upgrade package, clean stale npx cache, and refresh all installed agent hooks/plugins
+npx -y dont-leak-mcp@latest update
 ```
 
 ### Connect an MCP Client (Claude Desktop, Cursor, Antigravity)
@@ -53,9 +56,16 @@ Because standard MCP servers are passive tools, Don't Leak also provides three l
    - **`cursor`**: `.cursor/hooks.json` (`beforeSubmitPrompt` + `beforeReadFile` + `beforeShellExecution`)
    - **`gemini`**: `.gemini/settings.json` (`BeforeAgent` + `BeforeTool`)
    - **`windsurf`**: `.windsurf/hooks.json` (`pre_user_prompt` + `pre_read_code` + `pre_run_command`, exit-code `2` block)
-   - **`cline`**: `.clinerules/hooks/UserPromptSubmit` & `PreToolUse`
+   - **`cline`**: `.clinerules/hooks/UserPromptSubmit` & `PreToolUse` (global: `~/Documents/Cline/Rules/Hooks/*`)
    - **`copilot`**: `.github/hooks/dont-leak.json` (`userPromptSubmitted` + `preToolUse`)
    - **`codex`**: `.codex/hooks.json` (`UserPromptSubmit` + `PreToolUse`, exit-code `2` block)
+
+   Whenever a new Don't Leak release updates hook or plugin schemas, run one command to upgrade and regenerate all installed global and workspace hooks automatically:
+   ```bash
+   npx -y dont-leak-mcp@latest update
+   # or inspect status without modifying files:
+   npx -y dont-leak-mcp update --check
+   ```
 2. **Safe Local File Reader (`read_sanitized_file`)**:
    MCP tool that reads `.env`, logs, and configs in-process and returns only sanitized text to the AI client.
 3. **Local LLM HTTP Proxy (`dont-leak-mcp proxy`)**:
@@ -77,11 +87,11 @@ npx -y dont-leak-mcp detokenize ./ai-response.txt
 
 ## Architecture
 
-- **`packages/core`**: Shared detection, deterministic overlap resolution, output validation, RE2-WASM custom rule compiler, and accuracy/throughput benchmark corpus.
-- **`packages/storage`**: Atomic YAML config loader/writer, `scrypt` admin password store, config snapshot backup/rollback, and WAL-mode SQLite metadata audit (`node:sqlite`).
+- **`packages/core`**: Shared detection, contextual Shannon entropy, deterministic overlap resolution, output validation, and RE2-WASM custom rule compiler.
+- **`packages/storage`**: Atomic YAML config loader/writer, `scrypt` admin password store, hybrid `RSA-OAEP` + `AES-256-GCM` token vault, config snapshot backup/rollback, and WAL-mode SQLite metadata audit (`node:sqlite`).
 - **`apps/mcp-server`**: Standalone npm package (`dont-leak-mcp`) exposing MCP tools, read-only metadata resources, prompts, CLI subcommands, and bundled Dashboard assets.
 - **`apps/dashboard`**: Local Hono HTTP API + React/Vite/Tailwind/shadcn Web Dashboard, bound to `127.0.0.1` by default with `scrypt` password auth, `HttpOnly` session cookies, and CSRF tokens.
-- **`apps/cli`**: Interactive `@clack/prompts` wizard, `doctor` diagnostics, and `backup` / `restore` commands.
+- **`apps/cli`**: Interactive `@clack/prompts` wizard, `update` hook/cache upgrader, 10-agent lifecycle hooks, local HTTP reverse proxy, `doctor` diagnostics, and `backup` / `restore` commands.
 
 ## Docker Compose Deployment
 
@@ -172,28 +182,23 @@ allowlist:
 
 Note: `allowlist` entries (`literal`, `@domain` suffix, or `regex` RE2) skip `warn`, `mask`, and `redact` findings, while rules or words with `action: block` always override the allowlist.
 
-## Measured Benchmark (`pnpm benchmark`)
+## Measured Performance
 
-Evaluated locally on Node.js `v26.14.0` (Windows x64) across the 46-case structured positive + lookalike negative test corpus (`packages/core/src/benchmark.ts`, including contextual Shannon entropy) and a `1.00 MB` (`1,048,815` bytes) mixed sanitization + output-validation payload:
+Evaluated on Node.js `>= 22.13` (x64) across 46 positive + hard-negative lookalike cases (including contextual Shannon entropy) and a `1.00 MB` mixed sanitization + output-validation payload:
 
 | Metric | Measured Value |
 |---|---|
-| Structured corpus cases | `46` (`29` positive spans, `17` hard-negative lookalikes) |
-| Precision (corpus) | `1.0000` (`TP = 29`, `FP = 0`) |
-| Recall (corpus) | `1.0000` (`FN = 0`) |
-| False-positive rate (lookalike negatives) | `0.0000` (`TN = 17`) |
-| `1 MB` sanitize + output validation time | `311.66 ms` (`3.21 MB/s`) |
-| Heap delta during `1 MB` pass | `6.88 MB` |
-
-Re-run anytime on your hardware with `pnpm benchmark`.
+| Precision | `1.0000` (`FP = 0`) |
+| Recall | `1.0000` (`FN = 0`) |
+| False-positive rate (lookalike negatives) | `0.0000` |
+| `1 MB` sanitize + output validation throughput | `~3.21 MB/s` (`~312 ms`) |
+| Heap delta during `1 MB` pass | `~6.88 MB` |
 
 ## Limitations & Security Scope
 
 - Structured PII rules validate format and checksums across active country profiles (`id`, `us`, `eu`, `intl`: Email, Indonesian/US/E.164 phone numbers, NIK Kemendagri province/date, NPWP, Luhn payment cards, ISO 13616 MOD-97 IBAN, IPv4/IPv6, US SSN). Unstructured free-text person names and street addresses are intentionally excluded from regex-only rules to avoid a false sense of security.
-- Fail-closed guarantees apply to content routed through `dont-leak` tools or APIs; manual MCP integration cannot intercept an AI client if the client chooses not to call the tool.
+- Fail-closed guarantees apply to content routed through `dont-leak` tools, hooks, or proxy APIs; manual MCP integration alone cannot intercept an AI client if the client chooses not to call the tool.
 - For network-exposed Dashboard deployments, keep Don't Leak behind a TLS reverse proxy and list the external `host:port` in `DASHBOARD_ALLOWED_HOSTS`.
-
-Indonesian technical specification: see `docs/masterplan.md` and `DESIGN.md`.
 
 ## License
 

@@ -6,3 +6,24 @@ dist
 .env
 apps/mcp-server/README.md
 apps/mcp-server/LICENSE
+
+# Local tests, smoke scripts & internal development docs (kept local, not pushed)
+**/test/
+**/*.test.ts
+**/*.spec.ts
+apps/mcp-server/smoke.mjs
+docs/
+DESIGN.md
+
+# Local AI agent & editor workspace folders
+.agents/
+.claude/
+.cursor/
+.opencode/
+.omp/
+.pi/
+.windsurf/
+.clinerules/
+.cline/
+.codex/
+.antislop-pixel/

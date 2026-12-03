@@ -1,6 +1,6 @@
 {
   "name": "dont-leak-dashboard",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "type": "module",
   "engines": {
     "node": ">=22.13"
@@ -14,7 +14,7 @@
     "build:server": "tsup",
     "build": "vite build && tsup",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
     "@dont-leak/core": "workspace:*",

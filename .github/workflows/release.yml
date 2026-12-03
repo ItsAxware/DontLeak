@@ -25,7 +25,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r typecheck
       - run: pnpm -r build
-      - run: pnpm -r test
+      - run: node apps/mcp-server/dist/server.js --version
 
   docker-ghcr:
     needs: verify

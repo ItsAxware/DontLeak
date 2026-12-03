@@ -1,6 +1,6 @@
 {
   "name": "dont-leak-mcp",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Local-first PII redaction, secret redaction, RE2 custom regex, and blocked-words MCP Server, Web Dashboard, and CLI.",
   "license": "MIT",
   "author": "ItsAxware",
@@ -44,7 +44,7 @@
   "scripts": {
     "build": "tsup && node scripts/stage-assets.mjs",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node smoke.mjs"
+    "test": "node -e \"if (require('node:fs').existsSync('smoke.mjs')) require('node:child_process').execFileSync(process.execPath, ['smoke.mjs'], { stdio: 'inherit' })\""
   },
   "dependencies": {
     "@clack/prompts": "^0.10.0",

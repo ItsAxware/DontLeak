@@ -230,8 +230,8 @@ export function McpAndAccountSection({
   const interceptSnippets: Record<keyof typeof t.mcp.interceptTargets, string> = {
     cli:
       lang === "id"
-        ? `# Deteksi otomatis folder agent di proyek ini\nnpx -y dont-leak-mcp setup-hooks\n\n# Pasang spesifik (misal OpenCode + OMP + Antigravity)\nnpx -y dont-leak-mcp setup-hooks --target opencode,omp,antigravity --strict-prompt\n\n# Pasang global untuk semua 10 agent di mesin ini\nnpx -y dont-leak-mcp setup-hooks --target all --global\n\n# Lihat daftar lengkap target agent\nnpx -y dont-leak-mcp setup-hooks --list`
-        : `# Auto-detect installed agent folders in this project\nnpx -y dont-leak-mcp setup-hooks\n\n# Install specific agents (e.g. OpenCode + OMP + Antigravity)\nnpx -y dont-leak-mcp setup-hooks --target opencode,omp,antigravity --strict-prompt\n\n# Install globally for all 10 agents on this machine\nnpx -y dont-leak-mcp setup-hooks --target all --global\n\n# List all supported agent targets\nnpx -y dont-leak-mcp setup-hooks --list`,
+        ? `# Deteksi otomatis folder agent di proyek ini\nnpx -y dont-leak-mcp setup-hooks\n\n# Pasang spesifik (misal OpenCode + OMP + Antigravity)\nnpx -y dont-leak-mcp setup-hooks --target opencode,omp,antigravity --strict-prompt\n\n# Pasang global untuk semua 10 agent di mesin ini\nnpx -y dont-leak-mcp setup-hooks --target all --global\n\n# Upgrade paket & segarkan seluruh hook/plugin terpasang\nnpx -y dont-leak-mcp@latest update`
+        : `# Auto-detect installed agent folders in this project\nnpx -y dont-leak-mcp setup-hooks\n\n# Install specific agents (e.g. OpenCode + OMP + Antigravity)\nnpx -y dont-leak-mcp setup-hooks --target opencode,omp,antigravity --strict-prompt\n\n# Install globally for all 10 agents on this machine\nnpx -y dont-leak-mcp setup-hooks --target all --global\n\n# Upgrade package & refresh all installed agent hooks/plugins\nnpx -y dont-leak-mcp@latest update`,
     opencode: `# Install: npx -y dont-leak-mcp setup-hooks --target opencode\n# File: .opencode/plugins/dont-leak.js (global: ~/.opencode/plugins/dont-leak.js)\n# OpenCode v2.x plugin ({ id: "dont-leak", setup(ctx) }):\n# Hooks ctx.session.hook("prompt") and ctx.tool.hook("execute.before").`,
     omp: `# Install: npx -y dont-leak-mcp setup-hooks --target omp\n# Files: .omp/extensions/dont-leak.js + .omp/settings.json (also supports --target pi)\n# Hooks pi.on("input") (transforms/sanitizes prompt text or blocks) and pi.on("tool_call") ({ block: true }).`,
     antigravity: JSON.stringify(
@@ -240,7 +240,7 @@ export function McpAndAccountSection({
           PreInvocation: [{ type: "command", command: "npx -y dont-leak-mcp hook --format antigravity", timeout: 15 }],
           PreToolUse: [
             {
-              matcher: "read_file|view_file|view_file_outline|run_command",
+              matcher: "read_file|view_file|view_file_outline|run_command|grep_search",
               hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format antigravity", timeout: 15 }],
             },
           ],
@@ -255,7 +255,7 @@ export function McpAndAccountSection({
           UserPromptSubmit: [{ hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format claude" }] }],
           PreToolUse: [
             {
-              matcher: "Read|Bash",
+              matcher: "Read|Bash|Grep",
               hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format claude" }],
             },
           ],

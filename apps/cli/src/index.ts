@@ -28,18 +28,21 @@ import {
   setPassword,
   updatePolicy,
 } from "@dont-leak/storage";
-import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   SUPPORTED_HOOK_AGENTS,
   buildHookSnippets,
   evaluateHookPayload,
   installAgentHooks,
+  refreshInstalledHooks,
   resolveHookTargets,
   type HookAgentId,
+  type RefreshHooksResult,
 } from "./hooks.js";
 import { createProxyServer, handleProxyRequest, sanitizeLlmJsonBody } from "./proxy.js";
 
@@ -50,12 +53,15 @@ export {
   evaluateHookPayload,
   handleProxyRequest,
   installAgentHooks,
+  refreshInstalledHooks,
   resolveHookTargets,
   sanitizeLlmJsonBody,
 };
 
 export const CLI_COMMANDS = new Set([
   "setup",
+  "update",
+  "upgrade",
   "doctor",
   "backup",
   "backups",
@@ -340,6 +346,8 @@ Usage:
   dont-leak-mcp                     Start MCP Server over stdio
   dont-leak-mcp --allow-admin       Start MCP Server with rule/word/allowlist admin tools enabled
   dont-leak-mcp setup [--yes]       Run interactive setup wizard (or safe defaults with --yes)
+  dont-leak-mcp update [--check] [--hooks-only]
+                                    Upgrade package/npx cache and refresh all installed agent hooks/plugins
   dont-leak-mcp dashboard           Start local Web Dashboard & HTTP API
   dont-leak-mcp hook [--format <agent>] [--strict-prompt]
                                     Evaluate Agent lifecycle hook JSON from stdin
@@ -356,6 +364,218 @@ Usage:
   dont-leak-mcp backup [tag]        Create a timestamped config snapshot in backups/
   dont-leak-mcp backups             List available config snapshots
   dont-leak-mcp restore <target>    Restore config from a backup name or YAML file path`);
+}
+
+export function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, "").split("-")[0]!.split(".").map((n) => Number(n) || 0);
+  const pb = b.replace(/^v/i, "").split("-")[0]!.split(".").map((n) => Number(n) || 0);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+async function fetchLatestNpmVersion(fetchImpl: typeof fetch = fetch): Promise<string | null> {
+  try {
+    const res = await fetchImpl("https://registry.npmjs.org/dont-leak-mcp/latest", {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { version?: unknown };
+    return typeof data.version === "string" && data.version.trim() ? data.version.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function purgeStaleNpxCache(targetVersion: string, extraCacheDirs: string[] = []): number {
+  const home = homedir();
+  const candidates = new Set<string>([
+    ...extraCacheDirs,
+    ...(process.env.npm_config_cache ? [process.env.npm_config_cache] : []),
+    join(home, ".npm"),
+    ...(process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA, "npm-cache")] : []),
+    ...(process.env.APPDATA ? [join(process.env.APPDATA, "npm-cache")] : []),
+  ]);
+  const selfPath = resolve(fileURLToPath(import.meta.url));
+  let removed = 0;
+
+  for (const cacheRoot of candidates) {
+    const npxDir = join(cacheRoot, "_npx");
+    if (!existsSync(npxDir)) continue;
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(npxDir);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      const slotDir = resolve(npxDir, name);
+      const pkgJson = join(slotDir, "node_modules", "dont-leak-mcp", "package.json");
+      if (!existsSync(pkgJson)) continue;
+      if (selfPath.startsWith(slotDir)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(pkgJson, "utf8")) as { version?: string };
+        if (typeof parsed.version === "string" && compareSemver(parsed.version, targetVersion) < 0) {
+          rmSync(slotDir, { recursive: true, force: true });
+          removed += 1;
+        }
+      } catch {
+        /* ignore locked or unreadable cache entry */
+      }
+    }
+  }
+  return removed;
+}
+
+export interface UpdateOptions {
+  workspaceDir?: string;
+  homeDir?: string;
+  checkOnly?: boolean;
+  hooksOnly?: boolean;
+  internalRefreshed?: boolean;
+  commandOverride?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export async function runUpdate(
+  args: string[],
+  opts: UpdateOptions = {},
+): Promise<{ exitCode: number; latestVersion: string | null; hooks: RefreshHooksResult }> {
+  const checkOnly = Boolean(opts.checkOnly || args.includes("--check"));
+  const hooksOnly = Boolean(opts.hooksOnly || args.includes("--hooks-only") || args.includes("--offline"));
+  const internalRefreshed = Boolean(opts.internalRefreshed || args.includes("--internal-refreshed"));
+  const dIdx = args.indexOf("--dir");
+  const workspaceDir = resolve(opts.workspaceDir ?? (dIdx >= 0 && args[dIdx + 1] ? args[dIdx + 1]! : process.cwd()));
+  const homeDir = opts.homeDir ? resolve(opts.homeDir) : undefined;
+
+  let latestVersion: string | null = null;
+  if (!hooksOnly && !internalRefreshed) {
+    latestVersion = await fetchLatestNpmVersion(opts.fetchImpl);
+  }
+
+  if (checkOnly) {
+    const preview = refreshInstalledHooks({ workspaceDir, homeDir, checkOnly: true });
+    const status =
+      !latestVersion
+        ? `current v${DONT_LEAK_VERSION} (npm registry offline or unreachable)`
+        : compareSemver(latestVersion, DONT_LEAK_VERSION) > 0
+          ? `update available: v${DONT_LEAK_VERSION} -> v${latestVersion}`
+          : `up to date: v${DONT_LEAK_VERSION}`;
+    console.log(`Don't Leak ${status}`);
+    if (preview.detected.length === 0) {
+      console.log("Installed hooks/plugins: none detected");
+    } else {
+      for (const item of preview.detected) {
+        console.log(
+          `Installed hook [${item.agent}, ${item.global ? "global" : "workspace"}]: ${item.files.join(", ")}`,
+        );
+      }
+    }
+    return { exitCode: 0, latestVersion, hooks: preview };
+  }
+
+  if (latestVersion && compareSemver(latestVersion, DONT_LEAK_VERSION) > 0 && !hooksOnly && !internalRefreshed) {
+    console.log(`Upgrading Don't Leak v${DONT_LEAK_VERSION} -> v${latestVersion}...`);
+    const isShellWin = process.platform === "win32";
+    const globalCheck = spawnSync("npm", ["list", "-g", "--depth=0", "dont-leak-mcp", "--json"], {
+      encoding: "utf8",
+      shell: isShellWin,
+      timeout: 15000,
+    });
+    if (globalCheck.status === 0 && globalCheck.stdout?.includes("dont-leak-mcp")) {
+      const upGlobal = spawnSync("npm", ["install", "-g", `dont-leak-mcp@${latestVersion}`], {
+        stdio: "inherit",
+        shell: isShellWin,
+        timeout: 120000,
+      });
+      if (upGlobal.status === 0) {
+        console.log(`ok: updated global dont-leak-mcp to v${latestVersion}`);
+      }
+    }
+
+    const childArgs = [
+      "--yes",
+      `dont-leak-mcp@${latestVersion}`,
+      "update",
+      "--hooks-only",
+      "--internal-refreshed",
+      "--dir",
+      workspaceDir,
+    ];
+    const delegated = spawnSync("npx", childArgs, {
+      stdio: "inherit",
+      shell: isShellWin,
+      timeout: 120000,
+    });
+    purgeStaleNpxCache(latestVersion);
+    if (delegated.status === 0) {
+      const after = refreshInstalledHooks({ workspaceDir, homeDir, checkOnly: true });
+      return { exitCode: 0, latestVersion, hooks: after };
+    }
+    console.warn("warn: delegated npx refresh failed; refreshing hooks with local binary instead.");
+  }
+
+  const targetVer =
+    latestVersion && compareSemver(latestVersion, DONT_LEAK_VERSION) > 0 ? latestVersion : DONT_LEAK_VERSION;
+  const purgedCount = purgeStaleNpxCache(targetVer);
+  if (purgedCount > 0) {
+    console.log(`ok: cleaned ${purgedCount} stale npx cache slot(s)`);
+  }
+
+  if (existsSync(configPath())) {
+    try {
+      const cfg = loadConfig();
+      saveConfig(cfg);
+    } catch (e) {
+      console.error(`FAIL: invalid config at ${configPath()}: ${(e as Error).message}`);
+      return {
+        exitCode: 1,
+        latestVersion,
+        hooks: { detected: [], refreshed: [], removedLegacy: [], opencodeUpdated: false },
+      };
+    }
+  }
+
+  const hooks = refreshInstalledHooks({
+    workspaceDir,
+    homeDir,
+    commandOverride: opts.commandOverride,
+  });
+
+  for (const oldFile of hooks.removedLegacy) {
+    console.log(`ok: removed legacy plugin ${oldFile}`);
+  }
+  for (const file of hooks.refreshed) {
+    console.log(`ok: refreshed hook/plugin ${file}`);
+  }
+
+  if (hooks.opencodeUpdated && !opts.homeDir) {
+    const home = homedir();
+    const ocBin = existsSync(join(home, ".opencode", "bin", "opencode"))
+      ? join(home, ".opencode", "bin", "opencode")
+      : "opencode";
+    const st = spawnSync(ocBin, ["service", "status"], {
+      encoding: "utf8",
+      shell: process.platform === "win32",
+      timeout: 5000,
+    });
+    if (st.status === 0) {
+      spawnSync(ocBin, ["service", "restart"], {
+        encoding: "utf8",
+        shell: process.platform === "win32",
+        timeout: 10000,
+      });
+      console.log("ok: restarted OpenCode background service");
+    }
+  }
+
+  console.log(
+    `ok: Don't Leak v${DONT_LEAK_VERSION} ready (${hooks.refreshed.length} hook/plugin file(s) refreshed)`,
+  );
+  return { exitCode: 0, latestVersion, hooks };
 }
 
 function launchDashboard(extraArgs: string[]): Promise<number> {
@@ -410,6 +630,11 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (cmd === "setup") {
     return runSetup(cleanArgs.slice(1));
+  }
+
+  if (cmd === "update" || cmd === "upgrade") {
+    const res = await runUpdate(cleanArgs.slice(1));
+    return res.exitCode;
   }
 
   if (cmd === "backup") {
@@ -499,7 +724,7 @@ export async function runCli(argv: string[]): Promise<number> {
       console.log("  cursor       .cursor/hooks.json                 (global: ~/.cursor/hooks.json)");
       console.log("  gemini       .gemini/settings.json              (global: ~/.gemini/settings.json)");
       console.log("  windsurf     .windsurf/hooks.json               (global: ~/.codeium/windsurf/hooks.json)");
-      console.log("  cline        .clinerules/hooks/*                (global: ~/Documents/Cline/Hooks/*)");
+      console.log("  cline        .clinerules/hooks/*                (global: ~/Documents/Cline/Rules/Hooks/*)");
       console.log("  copilot      .github/hooks/dont-leak.json       (global: ~/.copilot/hooks/dont-leak.json)");
       console.log("  codex        .codex/hooks.json                  (global: ~/.codex/hooks.json)");
       return 0;
