@@ -1,4 +1,4 @@
-import { cpSync, existsSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,5 +12,9 @@ if (!existsSync(resolve(dashDist, "main.js")) || !existsSync(resolve(dashDist, "
 
 cpSync(resolve(dashDist, "main.js"), resolve(root, "dist/dashboard.js"));
 cpSync(resolve(dashDist, "client"), resolve(root, "dist/client"), { recursive: true });
-cpSync(resolve(repoRoot, "README.md"), resolve(root, "README.md"));
+const npmReadme = readFileSync(resolve(repoRoot, "README.md"), "utf8").replace(
+  /\(GUIDE\.md(?=[)#])/g,
+  "(https://github.com/ItsAxware/DontLeak/blob/main/GUIDE.md",
+);
+writeFileSync(resolve(root, "README.md"), npmReadme, "utf8");
 cpSync(resolve(repoRoot, "LICENSE"), resolve(root, "LICENSE"));
