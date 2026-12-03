@@ -1,8 +1,25 @@
 import { ArchiveRestore, Check, Copy, Download, Plus, RefreshCw } from "lucide-react";
 import * as React from "react";
-import { ApiError, apiFetch, type AuditRow, type BackupInfo, type StatusData } from "../lib/api.js";
+import {
+  ApiError,
+  apiFetch,
+  type AuditRow,
+  type BackupInfo,
+  type StatusData,
+  type VaultStatus,
+} from "../lib/api.js";
 import { useI18n } from "../lib/i18n.js";
-import { Button, Input, Label, StatusTag, Tabs, TabsList, TabsTrigger, Textarea } from "./ui/primitives.js";
+import {
+  Button,
+  Input,
+  Label,
+  StatusTag,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  Textarea,
+} from "./ui/primitives.js";
 
 export function AuditSection() {
   const { lang, t } = useI18n();
@@ -155,6 +172,27 @@ export function McpAndAccountSection({
   const [backupBusy, setBackupBusy] = React.useState(false);
   const [backupMsg, setBackupMsg] = React.useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
+  const [interceptTab, setInterceptTab] = React.useState("cli");
+  const [copiedIntercept, setCopiedIntercept] = React.useState(false);
+
+  const [vault, setVault] = React.useState<VaultStatus>(
+    status?.vault ?? { initialized: false, count: 0 },
+  );
+  const [vaultPwd, setVaultPwd] = React.useState("");
+  const [detokInput, setDetokInput] = React.useState("");
+  const [detokResult, setDetokResult] = React.useState<{
+    output: string;
+    restoredCount: number;
+    missingTokens: string[];
+  } | null>(null);
+  const [vaultBusy, setVaultBusy] = React.useState(false);
+  const [vaultMsg, setVaultMsg] = React.useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [copiedDetok, setCopiedDetok] = React.useState(false);
+
+  React.useEffect(() => {
+    if (status?.vault) setVault(status.vault);
+  }, [status]);
+
   const loadBackups = React.useCallback(async () => {
     try {
       const res = await apiFetch<{ backups: BackupInfo[]; yaml: string }>("/api/config/backups");
@@ -187,6 +225,138 @@ export function McpAndAccountSection({
     await navigator.clipboard.writeText(mcpSnippet);
     setCopiedMcp(true);
     setTimeout(() => setCopiedMcp(false), 2000);
+  }
+
+  const interceptSnippets: Record<string, string> = {
+    cli:
+      lang === "id"
+        ? `# Pasang hook otomatis di proyek saat ini (Antigravity, Claude Code, Cursor)\nnpx -y dont-leak-mcp setup-hooks --target all --strict-prompt\n\n# Atau pasang secara global untuk seluruh proyek di mesin ini\nnpx -y dont-leak-mcp setup-hooks --target all --global`
+        : `# Install automatic hooks in the current workspace (Antigravity, Claude Code, Cursor)\nnpx -y dont-leak-mcp setup-hooks --target all --strict-prompt\n\n# Or install globally across all workspaces on this machine\nnpx -y dont-leak-mcp setup-hooks --target all --global`,
+    agy: JSON.stringify(
+      {
+        "dont-leak-guard": {
+          PreInvocation: [{ type: "command", command: "npx -y dont-leak-mcp hook", timeout: 15 }],
+          PreToolUse: [
+            {
+              matcher: "read_file|view_file|view_file_outline|run_command",
+              hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook", timeout: 15 }],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
+    claude: JSON.stringify(
+      {
+        hooks: {
+          UserPromptSubmit: [{ hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook" }] }],
+          PreToolUse: [
+            {
+              matcher: "Read|Bash",
+              hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook" }],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
+    proxy:
+      lang === "id"
+        ? `# Jalankan proxy lokal di 127.0.0.1:8787\nnpx -y dont-leak-mcp proxy --port 8787\n\n# Arahkan klien SDK / aplikasi chat ke endpoint lokal:\nOPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1\nANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic`
+        : `# Start local sanitizing proxy on 127.0.0.1:8787\nnpx -y dont-leak-mcp proxy --port 8787\n\n# Point SDKs or chat apps to the local endpoints:\nOPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1\nANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic`,
+  };
+
+  async function handleCopyIntercept() {
+    await navigator.clipboard.writeText(interceptSnippets[interceptTab] ?? "");
+    setCopiedIntercept(true);
+    setTimeout(() => setCopiedIntercept(false), 2000);
+  }
+
+  async function handleInitVault(e: React.FormEvent) {
+    e.preventDefault();
+    if (!vaultPwd) return;
+    setVaultBusy(true);
+    setVaultMsg(null);
+    try {
+      const res = await apiFetch<{ vault: VaultStatus }>("/api/vault/init", {
+        method: "POST",
+        body: { password: vaultPwd },
+      });
+      setVault(res.vault);
+      setVaultPwd("");
+      onConfigRestored();
+      setVaultMsg({ kind: "ok", text: t.mcp.vaultInitedMsg });
+    } catch (err) {
+      setVaultMsg({
+        kind: "err",
+        text: err instanceof ApiError ? err.message : t.shell.apiUnreachable,
+      });
+    } finally {
+      setVaultBusy(false);
+    }
+  }
+
+  async function handleDetokenize(e: React.FormEvent) {
+    e.preventDefault();
+    if (!detokInput.trim() || !vaultPwd) return;
+    setVaultBusy(true);
+    setVaultMsg(null);
+    setDetokResult(null);
+    try {
+      const res = await apiFetch<{
+        output: string;
+        restoredCount: number;
+        missingTokens: string[];
+      }>("/api/vault/detokenize", {
+        method: "POST",
+        body: { text: detokInput, password: vaultPwd },
+      });
+      setDetokResult(res);
+      setVaultPwd("");
+    } catch (err) {
+      setVaultMsg({
+        kind: "err",
+        text: err instanceof ApiError ? err.message : t.shell.apiUnreachable,
+      });
+    } finally {
+      setVaultBusy(false);
+    }
+  }
+
+  async function handlePurgeVault() {
+    if (!vaultPwd) {
+      setVaultMsg({ kind: "err", text: t.login.errEmptyPwd });
+      return;
+    }
+    setVaultBusy(true);
+    setVaultMsg(null);
+    try {
+      const res = await apiFetch<{ deleted: number; vault: VaultStatus }>("/api/vault/purge", {
+        method: "POST",
+        body: { password: vaultPwd },
+      });
+      setVault(res.vault);
+      setVaultPwd("");
+      setDetokResult(null);
+      onConfigRestored();
+      setVaultMsg({ kind: "ok", text: t.mcp.vaultPurgedMsg(res.deleted) });
+    } catch (err) {
+      setVaultMsg({
+        kind: "err",
+        text: err instanceof ApiError ? err.message : t.shell.apiUnreachable,
+      });
+    } finally {
+      setVaultBusy(false);
+    }
+  }
+
+  async function handleCopyDetok() {
+    if (!detokResult?.output) return;
+    await navigator.clipboard.writeText(detokResult.output);
+    setCopiedDetok(true);
+    setTimeout(() => setCopiedDetok(false), 2000);
   }
 
   async function handleCreateSnapshot() {
@@ -361,9 +531,148 @@ export function McpAndAccountSection({
               </table>
             </div>
           </div>
+          <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold">{t.mcp.interceptTitle}</h3>
+                <p className="text-xs text-[var(--ink-muted)] mt-0.5">{t.mcp.interceptHint}</p>
+              </div>
+              <Button variant="secondary" size="sm" onClick={handleCopyIntercept}>
+                {copiedIntercept ? (
+                  <Check aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                ) : (
+                  <Copy aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+                <span>{copiedIntercept ? t.mcp.copiedJson : t.playground.copy}</span>
+              </Button>
+            </div>
+
+            <Tabs value={interceptTab} onValueChange={setInterceptTab}>
+              <TabsList>
+                <TabsTrigger value="cli">{t.mcp.tabCli}</TabsTrigger>
+                <TabsTrigger value="agy">{t.mcp.tabAgy}</TabsTrigger>
+                <TabsTrigger value="claude">{t.mcp.tabClaude}</TabsTrigger>
+                <TabsTrigger value="proxy">{t.mcp.tabProxy}</TabsTrigger>
+              </TabsList>
+              {(["cli", "agy", "claude", "proxy"] as const).map((tabKey) => (
+                <TabsContent key={tabKey} value={tabKey} className="pt-3">
+                  <pre className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 font-mono-tech text-xs whitespace-pre-wrap break-words overflow-x-auto">
+                    {interceptSnippets[tabKey]}
+                  </pre>
+                </TabsContent>
+              ))}
+            </Tabs>
+          </div>
         </section>
 
         <div className="min-w-0 lg:col-span-5 space-y-5">
+          <section className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-semibold">{t.mcp.vaultTitle}</h2>
+              <StatusTag tone={vault.initialized ? "clean" : "neutral"}>
+                {vault.initialized
+                  ? t.policy.vaultReadyBadge(vault.count)
+                  : t.policy.vaultUninitBadge}
+              </StatusTag>
+            </div>
+            <p className="text-xs text-[var(--ink-muted)]">{t.mcp.vaultHint}</p>
+
+            {vaultMsg && (
+              <div
+                role="alert"
+                className={
+                  vaultMsg.kind === "ok"
+                    ? "rounded-[6px] border border-[var(--status-ok)] bg-[#142419] p-3 text-sm text-[var(--status-ok)]"
+                    : "rounded-[6px] border border-[var(--status-danger)] bg-[#2b1715] p-3 text-sm text-[var(--status-danger)]"
+                }
+              >
+                {vaultMsg.text}
+              </div>
+            )}
+
+            {!vault.initialized ? (
+              <form onSubmit={handleInitVault} className="space-y-3">
+                <div>
+                  <Label htmlFor="vault-init-pwd">{t.mcp.vaultInitPwdLabel}</Label>
+                  <Input
+                    id="vault-init-pwd"
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder={t.login.passwordPlaceholder}
+                    value={vaultPwd}
+                    onChange={(e) => setVaultPwd(e.target.value)}
+                    required
+                  />
+                </div>
+                <Button type="submit" variant="primary" className="w-full" disabled={vaultBusy}>
+                  {t.mcp.vaultInitBtn}
+                </Button>
+              </form>
+            ) : (
+              <form onSubmit={handleDetokenize} className="space-y-3">
+                <div>
+                  <Label htmlFor="vault-detok-text">{t.mcp.vaultTextLabel}</Label>
+                  <Textarea
+                    id="vault-detok-text"
+                    className="font-mono-tech text-xs min-h-24"
+                    placeholder={t.mcp.vaultTextPlaceholder}
+                    value={detokInput}
+                    onChange={(e) => setDetokInput(e.target.value)}
+                    required
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="vault-detok-pwd">{t.mcp.vaultPwdLabel}</Label>
+                  <Input
+                    id="vault-detok-pwd"
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder={t.login.passwordPlaceholder}
+                    value={vaultPwd}
+                    onChange={(e) => setVaultPwd(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="submit" variant="primary" className="flex-1" disabled={vaultBusy}>
+                    {t.mcp.vaultDetokBtn}
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={vaultBusy}
+                    onClick={handlePurgeVault}
+                  >
+                    {t.mcp.vaultPurgeBtn}
+                  </Button>
+                </div>
+
+                {detokResult && (
+                  <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono-tech text-xs text-[var(--status-ok)]">
+                        {t.mcp.vaultResultLabel(
+                          detokResult.restoredCount,
+                          detokResult.missingTokens.length,
+                        )}
+                      </span>
+                      <Button variant="secondary" size="sm" onClick={handleCopyDetok}>
+                        {copiedDetok ? (
+                          <Check aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        ) : (
+                          <Copy aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        )}
+                        <span>{copiedDetok ? t.playground.copied : t.playground.copy}</span>
+                      </Button>
+                    </div>
+                    <pre className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono-tech text-xs whitespace-pre-wrap break-words overflow-x-auto">
+                      {detokResult.output}
+                    </pre>
+                  </div>
+                )}
+              </form>
+            )}
+          </section>
           <section className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
             <div>
               <h2 className="font-display text-lg font-semibold">{t.mcp.backupTitle}</h2>

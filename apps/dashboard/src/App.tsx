@@ -351,7 +351,7 @@ export function App() {
 
             <div className="ml-auto flex items-center gap-3">
               <span className="hidden md:inline font-mono-tech text-xs text-[var(--ink-muted)]">
-                v{status?.version ?? "1.1.0"}
+                v{status?.version ?? "1.2.0"}
               </span>
               <LangToggle />
             </div>

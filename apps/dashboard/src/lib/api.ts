@@ -34,8 +34,16 @@ export interface Policy {
   actions: Record<Category, Action>;
   enabled: Record<Category, boolean>;
   countryProfiles: CountryProfile[];
+  entropyDetection: boolean;
+  reversibleTokenization: boolean;
   failMode: "closed" | "open";
   maxInputBytes: number;
+}
+
+export interface VaultStatus {
+  initialized: boolean;
+  count: number;
+  createdAt?: string;
 }
 
 export interface ConfigData {
@@ -80,6 +88,7 @@ export interface StatusData {
   version: string;
   config: string;
   policy: Policy;
+  vault?: VaultStatus;
   builtinRules: {
     pii: BuiltinRuleInfo[];
     secret: BuiltinRuleInfo[];

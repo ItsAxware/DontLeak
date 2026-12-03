@@ -53,6 +53,8 @@ export const policyPatchSchema = z.object({
   actions: z.record(category, action).optional(),
   enabled: z.record(category, z.boolean()).optional(),
   countryProfiles: z.array(countryProfile).min(1).max(4).optional(),
+  entropyDetection: z.boolean().optional(),
+  reversibleTokenization: z.boolean().optional(),
   failMode: z.enum(["closed", "open"]).optional(),
   maxInputBytes: z.number().int().min(1024).max(10_000_000).optional(),
 });
@@ -110,6 +112,10 @@ export function toEngineOptions(c: Config): EngineOptions {
       ...(c.policy.failMode && { failMode: c.policy.failMode }),
       ...(c.policy.maxInputBytes && { maxInputBytes: c.policy.maxInputBytes }),
       ...(c.policy.countryProfiles && { countryProfiles: [...new Set(c.policy.countryProfiles)] }),
+      ...(c.policy.entropyDetection !== undefined && { entropyDetection: c.policy.entropyDetection }),
+      ...(c.policy.reversibleTokenization !== undefined && {
+        reversibleTokenization: c.policy.reversibleTokenization,
+      }),
       actions: { ...DEFAULT_POLICY.actions, ...c.policy.actions },
       enabled: { ...DEFAULT_POLICY.enabled, ...c.policy.enabled },
     },

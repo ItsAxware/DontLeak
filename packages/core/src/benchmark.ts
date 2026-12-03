@@ -39,6 +39,8 @@ export const BENCHMARK_CASES: BenchmarkCase[] = [
   { id: "sec-bearer", group: "secret", input: "Authorization: Bearer tok_9876543210abcdefghijklmnop", expectedLabels: ["BEARER_TOKEN"] },
   { id: "sec-db", group: "secret", input: "DATABASE_URL=postgresql://svc_app:Sup3rS3cretDbPass@db.internal:5432/core", expectedLabels: ["DB_CREDENTIAL"] },
   { id: "sec-pwd", group: "secret", input: 'client_secret = "prodSecretValue991"', expectedLabels: ["PASSWORD"] },
+  { id: "sec-entropy-env", group: "secret", input: "SUPABASE_SERVICE_ROLE_KEY=sbp_v1_8f9K2mPqR7xLw4nZt6vBc3dFgH1jKlMn", expectedLabels: ["HIGH_ENTROPY_SECRET"] },
+  { id: "sec-entropy-hdr", group: "secret", input: "Authorization: ApiKey k9Xm2Qp7Lw4Nz8Vb3Cf6Gh1Jk5Mn0Pr2", expectedLabels: ["HIGH_ENTROPY_SECRET"] },
 
   // Positive Custom Regex & Blocked Words
   { id: "custom-emp", group: "custom", input: "Assigned to badge EMP-482910 today.", expectedLabels: ["EMPLOYEE_ID"] },
@@ -56,6 +58,9 @@ export const BENCHMARK_CASES: BenchmarkCase[] = [
   { id: "neg-blocked-substring", group: "negative", input: "Declassified public archive from 1998.", expectedLabels: [] },
   { id: "neg-code-snippet", group: "negative", input: "function add(a: number, b: number) { return a + b; }", expectedLabels: [] },
   { id: "neg-sha256", group: "negative", input: "sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", expectedLabels: [] },
+  { id: "neg-entropy-uuid-key", group: "negative", input: "WEBHOOK_SIGNING_KEY=550e8400-e29b-41d4-a716-446655440000", expectedLabels: [] },
+  { id: "neg-entropy-public-key", group: "negative", input: "PUBLIC_KEY=k9Xm2Qp7Lw4Nz8Vb3Cf6Gh1Jk5Mn0Pr2", expectedLabels: [] },
+  { id: "neg-entropy-filepath", group: "negative", input: "PRIVATE_KEY_PATH=/etc/ssl/private/server_prod_2026.pem", expectedLabels: [] },
   { id: "neg-iban-bad-mod97", group: "negative", input: "Invalid account DE00 3704 0044 0532 0130 00 rejected.", expectedLabels: [] },
   { id: "neg-time-colons", group: "negative", input: "Window scheduled at 14:30:05 UTC.", expectedLabels: [] },
   { id: "neg-prose-id", group: "negative", input: "Rapat evaluasi triwulan ketiga dilaksanakan pada pukul 14.30 WIB di ruang utama.", expectedLabels: [] },

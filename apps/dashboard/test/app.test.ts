@@ -138,4 +138,28 @@ describe("dashboard api with scrypt session + CSRF", () => {
     expect(afterDelete.status).toBe("clean"); // now redact word remains, and allowlist skips non-block!
     expect((await post("/api/allowlist/delete", { value: "ProjectGaruda", kind: "literal" })).status).toBe(200);
   });
+
+  it("initializes encrypted vault, seals reversible tokens in playground, rejects wrong password, and detokenizes", async () => {
+    expect((await post("/api/vault/init", { password: "wrong-password" })).status).toBe(401);
+    const initRes = await post("/api/vault/init", { password: "valid-password-123" });
+    expect(initRes.status).toBe(200);
+
+    const pg = await (
+      await post("/api/playground", {
+        content: "Send report to finance@corp.id using TOKEN=9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3",
+      })
+    ).json();
+    expect(pg.output).toMatch(/<EMAIL_V[0-9A-F]{6}>/);
+    expect(pg.output).toMatch(/<SECRET_HIGH_ENTROPY_SECRET_V[0-9A-F]{6}>/);
+
+    expect((await post("/api/vault/detokenize", { text: pg.output, password: "bad" })).status).toBe(401);
+    const detok = await (
+      await post("/api/vault/detokenize", { text: pg.output, password: "valid-password-123" })
+    ).json();
+    expect(detok.output).toBe("Send report to finance@corp.id using TOKEN=9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3");
+    expect(detok.restoredCount).toBe(2);
+
+    const purgeRes = await (await post("/api/vault/purge", { password: "valid-password-123" })).json();
+    expect(purgeRes.deleted).toBe(2);
+  });
 });

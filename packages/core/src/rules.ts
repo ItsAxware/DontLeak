@@ -69,6 +69,55 @@ function validIpv4(s: string): boolean {
   return s.split(".").every((p) => Number(p) <= 255 && String(Number(p)) === p);
 }
 
+/** Calculate Shannon entropy in bits per character. */
+export function shannonEntropy(s: string): number {
+  if (s.length === 0) return 0;
+  const counts = new Map<string, number>();
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  let entropy = 0;
+  const len = s.length;
+  for (const n of counts.values()) {
+    const p = n / len;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PLACEHOLDER_RE =
+  /^(?:<[^>]+>|\[[^\]]+\]|\*+|x+|your[_-].*|changeme|example.*|sample.*|dummy.*|todo.*|null|none|undefined|true|false)$/i;
+const NON_SECRET_KEY_PREFIX =
+  /(?:^|[_.-])(?:public|primary|foreign|cache|sort|partition|routing|schema|translation|i18n|locale|label|storage|bucket|object|file|path|url|host|port|region|version|commit|sha256|sha512|integrity|etag|csrf|page|next|cursor)[_-]?(?:key|token|secret)?$/i;
+
+/** Validate that a candidate string looks like a high-entropy random credential rather than prose, UUID, path, or identifier. */
+export function isHighEntropySecret(candidate: string): boolean {
+  if (candidate.length < 20 || candidate.length > 256) return false;
+  if (PLACEHOLDER_RE.test(candidate) || UUID_RE.test(candidate)) return false;
+  if (/^sha(?:1|256|384|512)-/i.test(candidate)) return false;
+  if (/:\/\/|^\/[A-Za-z0-9._/-]+$|^[A-Za-z]:\\|\.(?:js|ts|tsx|jsx|json|yaml|yml|md|pem|crt|sql|sh|py|html|css)$/i.test(candidate)) {
+    return false;
+  }
+  // Reject pure lowercase/uppercase words or pure camelCase/PascalCase code identifiers without digits/symbols.
+  if (/^[a-z_-]+$/.test(candidate) || /^[A-Z_-]+$/.test(candidate)) return false;
+  if (/^[A-Za-z]+$/.test(candidate)) return false;
+
+  const h = shannonEntropy(candidate);
+  if (/^[0-9a-fA-F]{32,128}$/.test(candidate)) {
+    return /\d/.test(candidate) && /[a-fA-F]/.test(candidate) && h >= 3.25;
+  }
+
+  const hasLower = /[a-z]/.test(candidate);
+  const hasUpper = /[A-Z]/.test(candidate);
+  const hasDigit = /\d/.test(candidate);
+  const hasSym = /[+/=_-]/.test(candidate);
+  const classes = Number(hasLower) + Number(hasUpper) + Number(hasDigit) + Number(hasSym);
+  if (!hasDigit && classes < 3) return false;
+  return h >= 3.85;
+}
+
 export const PII_RULES: Rule[] = [
   {
     id: "pii.email", category: "pii", label: "EMAIL", severity: "medium", profiles: ["intl", "id", "us", "eu"],
@@ -140,4 +189,16 @@ export const SECRET_RULES: Rule[] = [
     pattern: /\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["']?([^\s"',;]{6,})/gid,
     group: 1,
     validate: (m) => !/^(?:<[^>]+>|\[[^\]]+\]|\*+|x+|your[_-].*|changeme|example|null|none|true|false)$/i.test(m) },
+  {
+    id: "secret.entropy",
+    category: "secret",
+    label: "HIGH_ENTROPY_SECRET",
+    severity: "high",
+    pattern:
+      /\b([A-Za-z0-9_.-]{0,48}(?:secret|token|api[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|service[_-]?role[_-]?key|webhook[_-]?key|master[_-]?key|auth[_-]?key|access[_-]?key|passphrase)|X-API-Key|Authorization)\b["']?\s*(?:[:=]\s*(?:Bearer\s+|Token\s+|ApiKey\s+)?|\s+(?:Token|ApiKey)\s+)["']?([A-Za-z0-9+/=_-]{20,256})/gid,
+    group: 2,
+    validate: isHighEntropySecret,
+  },
 ];
+
+export { NON_SECRET_KEY_PREFIX };

@@ -1,23 +1,25 @@
 import {
   PII_RULES,
   SECRET_RULES,
-  createEngine,
   execAll,
   makeRe2,
-  toEngineOptions,
 } from "@dont-leak/core";
 import {
   addAllowlist,
   addRule,
   addWord,
-  audit,
   configPath,
   createBackup,
+  detokenizeText,
+  executeProtection,
   exportConfigYaml,
+  getVaultStatus,
   hasPassword,
+  initVault,
   listBackups,
   loadConfig,
   overview,
+  purgeVault,
   recentAudit,
   removeAllowlist,
   removeRule,
@@ -25,6 +27,7 @@ import {
   resolvedPolicy,
   restoreBackup,
   restoreFromYaml,
+  rotatePassword,
   setPassword,
   setRuleEnabled,
   updatePolicy,
@@ -241,10 +244,7 @@ export function createApp(opts: AppOptions) {
         newPassword: z.string().min(8, "Password baru minimal 8 karakter.").max(256),
       })
       .parse(await c.req.json());
-    if (!verifyPassword(body.currentPassword)) {
-      return c.json({ error: "Password saat ini salah." }, 401);
-    }
-    setPassword(body.newPassword);
+    rotatePassword(body.currentPassword, body.newPassword);
     return c.json({ ok: true });
   });
 
@@ -252,9 +252,10 @@ export function createApp(opts: AppOptions) {
   app.get("/api/status", (c) =>
     c.json({
       ok: true,
-      version: "1.1.0",
+      version: "1.2.0",
       config: configPath(),
       policy: resolvedPolicy(),
+      vault: getVaultStatus(),
       builtinRules: {
         pii: PII_RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity, profiles: r.profiles })),
         secret: SECRET_RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity })),
@@ -364,10 +365,35 @@ export function createApp(opts: AppOptions) {
         mode: z.enum(["sanitize", "scan"]).default("sanitize"),
       })
       .parse(await c.req.json());
-    const engine = createEngine(toEngineOptions(loadConfig()));
-    const r = body.mode === "scan" ? engine.scan(body.content) : engine.sanitize(body.content);
-    audit("dashboard", r);
-    return c.json(r);
+    return c.json(executeProtection(body.content, "dashboard", body.mode));
+  });
+
+  // ---- Human-only Encrypted Token Vault endpoints (Masterplan 4.3) ----
+  app.get("/api/vault/status", (c) =>
+    c.json({ ...getVaultStatus(), enabled: Boolean(resolvedPolicy().reversibleTokenization) }),
+  );
+
+  app.post("/api/vault/init", async (c) => {
+    const body = z.object({ password: z.string().min(1).max(256) }).parse(await c.req.json());
+    const vault = initVault(body.password);
+    const config = updatePolicy({ reversibleTokenization: true });
+    return c.json({ ok: true, vault, policy: resolvedPolicy(config) });
+  });
+
+  app.post("/api/vault/detokenize", async (c) => {
+    const body = z
+      .object({
+        text: z.string().min(1).max(1_000_000),
+        password: z.string().min(1).max(256),
+      })
+      .parse(await c.req.json());
+    return c.json({ ok: true, ...detokenizeText(body.text, body.password) });
+  });
+
+  app.post("/api/vault/purge", async (c) => {
+    const body = z.object({ password: z.string().min(1).max(256) }).parse(await c.req.json());
+    const res = purgeVault(body.password);
+    return c.json({ ok: true, ...res, vault: getVaultStatus() });
   });
 
   // ---- Static Vite SPA serving (with strict path-traversal protection) ----

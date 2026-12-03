@@ -122,6 +122,8 @@ export function PolicySection({
           failMode: policy.failMode,
           maxInputBytes: policy.maxInputBytes,
           countryProfiles: policy.countryProfiles ?? PROFILE_KEYS,
+          entropyDetection: policy.entropyDetection ?? true,
+          reversibleTokenization: policy.reversibleTokenization ?? false,
           enabled: policy.enabled,
           actions: policy.actions,
         },
@@ -300,35 +302,72 @@ export function PolicySection({
           </div>
         </section>
 
-        <section className="grid gap-4 sm:grid-cols-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
-          <div className="min-w-0">
-            <Label htmlFor="fail-mode">{t.policy.failModeLabel}</Label>
-            <Select
-              id="fail-mode"
-              value={policy.failMode}
-              onChange={(e) =>
-                setPolicy({ ...policy, failMode: e.target.value as "closed" | "open" })
-              }
-            >
-              <option value="closed">{t.policy.failClosed}</option>
-              <option value="open">{t.policy.failOpen}</option>
-            </Select>
+        <section className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] divide-y divide-[var(--border-subtle)]">
+          <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5 max-w-xl">
+              <h2 className="font-semibold text-sm sm:text-base">{t.policy.entropyTitle}</h2>
+              <p className="text-xs sm:text-sm text-[var(--ink-muted)]">{t.policy.entropyDesc}</p>
+            </div>
+            <Switch
+              id="entropy-detect"
+              aria-label={t.policy.entropyTitle}
+              checked={policy.entropyDetection ?? true}
+              onCheckedChange={(checked) => setPolicy({ ...policy, entropyDetection: checked })}
+            />
           </div>
 
-          <div className="min-w-0">
-            <Label htmlFor="max-bytes">{t.policy.maxBytesLabel}</Label>
-            <Input
-              id="max-bytes"
-              type="number"
-              min={1024}
-              max={10000000}
-              step={1}
-              className="font-mono-tech"
-              value={policy.maxInputBytes}
-              onChange={(e) =>
-                setPolicy({ ...policy, maxInputBytes: Number(e.target.value) || 1024 })
+          <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5 max-w-xl">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-semibold text-sm sm:text-base">{t.policy.reversibleTitle}</h2>
+                <StatusTag tone={status?.vault?.initialized ? "clean" : "neutral"}>
+                  {status?.vault?.initialized
+                    ? t.policy.vaultReadyBadge(status.vault.count)
+                    : t.policy.vaultUninitBadge}
+                </StatusTag>
+              </div>
+              <p className="text-xs sm:text-sm text-[var(--ink-muted)]">{t.policy.reversibleDesc}</p>
+            </div>
+            <Switch
+              id="reversible-vault"
+              aria-label={t.policy.reversibleTitle}
+              checked={policy.reversibleTokenization ?? false}
+              onCheckedChange={(checked) =>
+                setPolicy({ ...policy, reversibleTokenization: checked })
               }
             />
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2 p-5">
+            <div className="min-w-0">
+              <Label htmlFor="fail-mode">{t.policy.failModeLabel}</Label>
+              <Select
+                id="fail-mode"
+                value={policy.failMode}
+                onChange={(e) =>
+                  setPolicy({ ...policy, failMode: e.target.value as "closed" | "open" })
+                }
+              >
+                <option value="closed">{t.policy.failClosed}</option>
+                <option value="open">{t.policy.failOpen}</option>
+              </Select>
+            </div>
+
+            <div className="min-w-0">
+              <Label htmlFor="max-bytes">{t.policy.maxBytesLabel}</Label>
+              <Input
+                id="max-bytes"
+                type="number"
+                min={1024}
+                max={10000000}
+                step={1}
+                className="font-mono-tech"
+                value={policy.maxInputBytes}
+                onChange={(e) =>
+                  setPolicy({ ...policy, maxInputBytes: Number(e.target.value) || 1024 })
+                }
+              />
+            </div>
           </div>
         </section>
 

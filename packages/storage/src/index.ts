@@ -15,14 +15,19 @@ import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 import {
   DEFAULT_POLICY,
+  createEngine,
   parseConfig,
   policyPatchSchema,
   serializeConfig,
+  toEngineOptions,
   type Config,
   type Policy,
   type PolicyPatch,
   type SanitizeResult,
 } from "@dont-leak/core";
+import { createVaultController, type VaultStatus } from "./vault.js";
+
+export type { VaultStatus };
 
 // require() because vite/esbuild strip the "node:" prefix from node:sqlite and then fail to resolve "sqlite".
 const { DatabaseSync: Db } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -68,6 +73,10 @@ export function resolvedPolicy(c: Config = loadConfig()): Policy {
     ...(c.policy.failMode && { failMode: c.policy.failMode }),
     ...(c.policy.maxInputBytes && { maxInputBytes: c.policy.maxInputBytes }),
     ...(c.policy.countryProfiles && { countryProfiles: [...new Set(c.policy.countryProfiles)] }),
+    ...(c.policy.entropyDetection !== undefined && { entropyDetection: c.policy.entropyDetection }),
+    ...(c.policy.reversibleTokenization !== undefined && {
+      reversibleTokenization: c.policy.reversibleTokenization,
+    }),
     actions: { ...DEFAULT_POLICY.actions, ...c.policy.actions },
     enabled: { ...DEFAULT_POLICY.enabled, ...c.policy.enabled },
   };
@@ -278,6 +287,10 @@ export const updatePolicy = (patch: PolicyPatch) => {
       ...(valid.failMode !== undefined && { failMode: valid.failMode }),
       ...(valid.maxInputBytes !== undefined && { maxInputBytes: valid.maxInputBytes }),
       ...(valid.countryProfiles !== undefined && { countryProfiles: [...new Set(valid.countryProfiles)] }),
+      ...(valid.entropyDetection !== undefined && { entropyDetection: valid.entropyDetection }),
+      ...(valid.reversibleTokenization !== undefined && {
+        reversibleTokenization: valid.reversibleTokenization,
+      }),
       actions: { ...c.policy.actions, ...valid.actions },
       enabled: { ...c.policy.enabled, ...valid.enabled },
     };
@@ -331,6 +344,29 @@ export function verifyPassword(plain: string): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
+const vault = createVaultController({
+  getDataDir: dataDir,
+  verifyAdminPassword: verifyPassword,
+  hasAdminPassword: hasPassword,
+});
+
+export const isVaultInitialized = vault.isVaultInitialized;
+export const getVaultStatus = vault.getVaultStatus;
+export const initVault = vault.initVault;
+export const sealVaultTokens = vault.sealVaultTokens;
+export const detokenizeText = vault.detokenizeText;
+export const purgeVault = vault.purgeVault;
+
+export function rotatePassword(currentPlain: string, nextPlain: string): void {
+  if (!verifyPassword(currentPlain)) {
+    const err = new Error("Password saat ini salah.");
+    (err as Error & { status?: number }).status = 401;
+    throw err;
+  }
+  setPassword(nextPlain);
+  vault.rewrapVaultKey(currentPlain, nextPlain);
+}
+
 // ---- Audit: counts and labels only. Never content, values, or hashes of values. ----
 let db: DatabaseSync | undefined;
 let dbPath = "";
@@ -360,6 +396,8 @@ function open(): DatabaseSync {
   return db;
 }
 
+export type AuditSource = "mcp" | "dashboard" | "cli" | "hook" | "proxy";
+
 export interface AuditRow {
   id: number;
   ts: string;
@@ -370,7 +408,7 @@ export interface AuditRow {
 }
 
 /** Never throws: an audit failure must not break or leak from sanitization. */
-export function audit(source: "mcp" | "dashboard" | "cli", r: Pick<SanitizeResult, "status" | "summary" | "findings">): void {
+export function audit(source: AuditSource, r: Pick<SanitizeResult, "status" | "summary" | "findings">): void {
   try {
     open()
       .prepare("INSERT INTO audit(ts,source,status,findings,summary) VALUES(?,?,?,?,?)")
@@ -378,6 +416,47 @@ export function audit(source: "mcp" | "dashboard" | "cli", r: Pick<SanitizeResul
   } catch (e) {
     console.error("audit write failed:", (e as Error).message);
   }
+}
+
+/** Shared execution pipeline across MCP, Dashboard, CLI, Hooks, and HTTP Proxy. */
+export function executeProtection(
+  content: string,
+  source: AuditSource,
+  mode: "sanitize" | "scan" = "sanitize",
+  opts: { recordAudit?: boolean } = {},
+): SanitizeResult {
+  const shouldAudit = opts.recordAudit !== false;
+  const cfg = loadConfig();
+  const engineOpts = toEngineOptions(cfg);
+  const engine = createEngine(engineOpts);
+
+  if (mode === "scan") {
+    const r = engine.scan(content);
+    if (shouldAudit) audit(source, r);
+    return r;
+  }
+
+  const useVault = Boolean(engineOpts.policy?.reversibleTokenization && isVaultInitialized());
+  const r = engine.sanitize(
+    content,
+    useVault
+      ? {
+          makeToken: (label, cat) => {
+            const hex = randomBytes(3).toString("hex").toUpperCase();
+            return cat === "secret" ? `<SECRET_${label}_V${hex}>` : `<${label}_V${hex}>`;
+          },
+          onRedacted: (items) => {
+            try {
+              sealVaultTokens(items, source);
+            } catch (e) {
+              console.error("vault seal failed:", (e as Error).message);
+            }
+          },
+        }
+      : undefined,
+  );
+  if (shouldAudit) audit(source, r);
+  return r;
 }
 
 export function recentAudit(limit = 100, status?: string): AuditRow[] {

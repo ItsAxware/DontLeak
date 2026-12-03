@@ -13,20 +13,41 @@ import {
   backupsDir,
   configPath,
   createBackup,
+  detokenizeText,
+  getVaultStatus,
   hasPassword,
+  initVault,
   listBackups,
   loadConfig,
   overview,
+  purgeVault,
   restoreBackup,
   restoreFromYaml,
   saveConfig,
   setPassword,
+  updatePolicy,
 } from "@dont-leak/storage";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  buildHookSnippets,
+  evaluateHookPayload,
+  installAgentHooks,
+  type HookTarget,
+} from "./hooks.js";
+import { createProxyServer, handleProxyRequest, sanitizeLlmJsonBody } from "./proxy.js";
+
+export {
+  buildHookSnippets,
+  createProxyServer,
+  evaluateHookPayload,
+  handleProxyRequest,
+  installAgentHooks,
+  sanitizeLlmJsonBody,
+};
 
 export const CLI_COMMANDS = new Set([
   "setup",
@@ -36,6 +57,11 @@ export const CLI_COMMANDS = new Set([
   "restore",
   "set-password",
   "dashboard",
+  "hook",
+  "setup-hooks",
+  "proxy",
+  "vault",
+  "detokenize",
   "help",
   "--help",
   "-h",
@@ -103,10 +129,11 @@ export function runDiagnostics(adminFlag = false): { ok: boolean; checks: Doctor
     checks.push({ name: "sqlite", ok: false, detail: (e as Error).message });
   }
 
+  const vs = getVaultStatus();
   checks.push({
     name: "auth",
     ok: true,
-    detail: `dashboard password ${hasPassword() ? "configured" : "not set"}, mcp admin ${adminFlag ? "on" : "off"}, backups ${listBackups().length}`,
+    detail: `dashboard password ${hasPassword() ? "configured" : "not set"}, mcp admin ${adminFlag ? "on" : "off"}, vault ${vs.initialized ? `${vs.count} tokens` : "off"}, backups ${listBackups().length}`,
   });
 
   return { ok: checks.every((c) => c.ok), checks };
@@ -228,6 +255,10 @@ async function runSetup(args: string[]): Promise<number> {
       failMode,
       maxInputBytes: base.policy.maxInputBytes ?? 1_000_000,
       countryProfiles,
+      ...(base.policy.entropyDetection !== undefined && { entropyDetection: base.policy.entropyDetection }),
+      ...(base.policy.reversibleTokenization !== undefined && {
+        reversibleTokenization: base.policy.reversibleTokenization,
+      }),
       actions: preset.actions,
       enabled: {
         pii: enabledSet.has("pii"),
@@ -278,10 +309,20 @@ function printHelp(): void {
 
 Usage:
   dont-leak-mcp                     Start MCP Server over stdio
-  dont-leak-mcp --allow-admin       Start MCP Server with rule/word admin tools enabled
+  dont-leak-mcp --allow-admin       Start MCP Server with rule/word/allowlist admin tools enabled
   dont-leak-mcp setup [--yes]       Run interactive setup wizard (or safe defaults with --yes)
   dont-leak-mcp dashboard           Start local Web Dashboard & HTTP API
-  dont-leak-mcp doctor              Run config, RE2, and SQLite health diagnostics
+  dont-leak-mcp hook [--strict-prompt]
+                                    Evaluate Agent lifecycle hook JSON from stdin (Antigravity, Claude Code, Cursor)
+  dont-leak-mcp setup-hooks [--target antigravity|claude|cursor|all] [--global] [--strict-prompt]
+                                    Install automatic pre-prompt & pre-tool interception hooks
+  dont-leak-mcp proxy [--port 8787] [--host 127.0.0.1] [--upstream <url>]
+                                    Start local LLM HTTP sanitizing reverse proxy (/openai, /anthropic, /gemini)
+  dont-leak-mcp vault [status|init|purge]
+                                    Manage local RSA-OAEP + AES-256-GCM encrypted token vault
+  dont-leak-mcp detokenize <text-or-file>
+                                    Human-only restoration of <LABEL_VXXXXXX> vault tokens (requires admin password)
+  dont-leak-mcp doctor              Run config, RE2, vault, and SQLite health diagnostics
   dont-leak-mcp set-password        Set or rotate Dashboard admin password (scrypt)
   dont-leak-mcp backup [tag]        Create a timestamped config snapshot in backups/
   dont-leak-mcp backups             List available config snapshots
@@ -395,6 +436,113 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (cmd === "dashboard") {
     return launchDashboard(cleanArgs.slice(1));
+  }
+
+  if (cmd === "hook") {
+    const strictPrompt = cleanArgs.includes("--strict-prompt");
+    const raw = readFileSync(0, "utf8");
+    const { stdoutJson, exitCode } = evaluateHookPayload(raw, { strictPrompt });
+    process.stdout.write(JSON.stringify(stdoutJson) + "\n");
+    return exitCode;
+  }
+
+  if (cmd === "setup-hooks") {
+    const tIdx = cleanArgs.indexOf("--target");
+    const rawTarget = (tIdx >= 0 ? cleanArgs[tIdx + 1] : "all") as HookTarget;
+    if (!["antigravity", "claude", "cursor", "all"].includes(rawTarget)) {
+      console.error("Invalid --target. Choose: antigravity | claude | cursor | all");
+      return 1;
+    }
+    const dIdx = cleanArgs.indexOf("--dir");
+    const workspaceDir = dIdx >= 0 ? cleanArgs[dIdx + 1] : process.cwd();
+    const isGlobal = cleanArgs.includes("--global");
+    const strictPrompt = cleanArgs.includes("--strict-prompt");
+    const res = installAgentHooks({ target: rawTarget, workspaceDir, global: isGlobal, strictPrompt });
+    for (const f of res.written) {
+      console.log(`ok: configured Don't Leak hook in ${f}`);
+    }
+    return 0;
+  }
+
+  if (cmd === "proxy") {
+    const pIdx = cleanArgs.indexOf("--port");
+    const hIdx = cleanArgs.indexOf("--host");
+    const uIdx = cleanArgs.indexOf("--upstream");
+    const port = Number((pIdx >= 0 ? cleanArgs[pIdx + 1] : undefined) ?? process.env.PROXY_PORT ?? 8787);
+    const host = (hIdx >= 0 ? cleanArgs[hIdx + 1] : undefined) ?? process.env.PROXY_HOST ?? "127.0.0.1";
+    const upstream = uIdx >= 0 ? cleanArgs[uIdx + 1] : undefined;
+    const srv = createProxyServer({ host, port, upstream });
+    await new Promise<void>((resolveReady) => {
+      srv.listen(port, host, () => {
+        console.log(`Don't Leak HTTP Proxy listening on http://${host}:${port} (/openai, /anthropic, /gemini)`);
+        resolveReady();
+      });
+    });
+    await new Promise<void>((resolveStop) => {
+      const stop = () => srv.close(() => resolveStop());
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+    });
+    return 0;
+  }
+
+  if (cmd === "vault") {
+    const sub = cleanArgs[1] ?? "status";
+    if (sub === "status") {
+      const st = getVaultStatus();
+      console.log(
+        `vault: ${st.initialized ? "initialized" : "not initialized"}, tokens=${st.count}` +
+          (st.createdAt ? `, created=${st.createdAt}` : ""),
+      );
+      return 0;
+    }
+    const pwd =
+      process.env.DONT_LEAK_PASSWORD ??
+      ((await clack.password({ message: "Enter Dashboard admin password:" })) as string);
+    if (!pwd || clack.isCancel(pwd)) return 1;
+    try {
+      if (sub === "init") {
+        const st = initVault(pwd);
+        updatePolicy({ reversibleTokenization: true });
+        console.log(`ok: encrypted token vault ready (${st.count} tokens) and reversibleTokenization enabled`);
+        return 0;
+      }
+      if (sub === "purge") {
+        const r = purgeVault(pwd);
+        console.log(`ok: purged ${r.deleted} encrypted tokens from vault`);
+        return 0;
+      }
+      console.error("Usage: dont-leak-mcp vault [status|init|purge]");
+      return 1;
+    } catch (e) {
+      console.error(`FAIL: ${(e as Error).message}`);
+      return 1;
+    }
+  }
+
+  if (cmd === "detokenize") {
+    const arg = cleanArgs[1];
+    if (!arg) {
+      console.error("Usage: dont-leak-mcp detokenize <text-or-file>");
+      return 1;
+    }
+    const input = existsSync(arg) ? readFileSync(arg, "utf8") : arg;
+    const pwd =
+      process.env.DONT_LEAK_PASSWORD ??
+      ((await clack.password({ message: "Enter Dashboard admin password to detokenize:" })) as string);
+    if (!pwd || clack.isCancel(pwd)) return 1;
+    try {
+      const res = detokenizeText(input, pwd);
+      process.stdout.write(res.output + (res.output.endsWith("\n") ? "" : "\n"));
+      console.error(
+        `restored ${res.restoredCount} token(s)` +
+          (res.missingTokens.length ? `; missing: ${res.missingTokens.join(", ")}` : ""),
+      );
+      return 0;
+    } catch (e) {
+      console.error(`FAIL: ${(e as Error).message}`);
+      return 1;
+    }
   }
 
   console.error(`Unknown command: ${cmd}`);

@@ -5,19 +5,20 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import {
   PII_RULES,
   SECRET_RULES,
-  createEngine,
   execAll,
   makeRe2,
-  toEngineOptions,
   type SanitizeResult,
 } from "@dont-leak/core";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { z } from "zod";
 import {
   addAllowlist,
   addRule,
   addWord,
-  audit,
   configPath,
+  executeProtection,
+  getVaultStatus,
   loadConfig,
   overview,
   removeAllowlist,
@@ -35,7 +36,7 @@ if (firstNonFlag && CLI_COMMANDS.has(firstNonFlag)) {
 }
 
 const admin = process.argv.includes("--allow-admin");
-const server = new McpServer({ name: "dont-leak", version: "1.1.0" });
+const server = new McpServer({ name: "dont-leak", version: "1.2.0" });
 
 const text = (o: unknown, isError = false) => ({
   content: [{ type: "text" as const, text: JSON.stringify(o, null, 2) }],
@@ -67,9 +68,7 @@ function report(r: SanitizeResult, withOutput: boolean) {
 /** Fresh engine per call; a broken config fails closed instead of silently disabling rules. */
 function run(content: string, sanitize: boolean) {
   try {
-    const e = createEngine(toEngineOptions(loadConfig()));
-    const r = sanitize ? e.sanitize(content) : e.scan(content);
-    audit("mcp", r);
+    const r = executeProtection(content, "mcp", sanitize ? "sanitize" : "scan");
     return report(r, sanitize);
   } catch (e) {
     return text({ status: "error", error: (e as Error).message }, true);
@@ -90,6 +89,64 @@ server.tool(
   async ({ content }) => run(content, true),
 );
 server.tool("redact_content", "Alias of sanitize_content.", input, async ({ content }) => run(content, true));
+
+server.tool(
+  "read_sanitized_file",
+  "Read a local text/config/log file and sanitize PII, secrets, custom rules, and blocked words locally BEFORE returning text to the model. Raw secrets never leave the local process.",
+  {
+    path: z.string().min(1).max(1024).describe("Local file path to read safely"),
+    start_line: z.number().int().min(1).optional().describe("Optional 1-based start line (inclusive)"),
+    end_line: z.number().int().min(1).optional().describe("Optional 1-based end line (inclusive)"),
+  },
+  async ({ path: rawPath, start_line, end_line }) => {
+    try {
+      const full = resolve(rawPath);
+      if (!existsSync(full) || !statSync(full).isFile()) {
+        return text({ status: "error", error: "File not found or not a regular file." }, true);
+      }
+      const pol = resolvedPolicy();
+      const st = statSync(full);
+      if (st.size > pol.maxInputBytes) {
+        return text({ status: "error", error: `File size (${st.size}B) exceeds maxInputBytes (${pol.maxInputBytes}B).` }, true);
+      }
+      const buf = readFileSync(full);
+      if (buf.includes(0)) {
+        return text({ status: "error", error: "Binary files are not supported by read_sanitized_file." }, true);
+      }
+      const allLines = buf.toString("utf8").split(/\r?\n/);
+      const sLine = Math.max(1, start_line ?? 1);
+      const eLine = Math.min(allLines.length, end_line ?? allLines.length);
+      const sliced = sLine <= eLine ? allLines.slice(sLine - 1, eLine).join("\n") : "";
+
+      const r = executeProtection(sliced, "mcp", "sanitize");
+      const blocked = r.status === "blocked" || r.status === "error";
+      return text(
+        {
+          status: r.status,
+          path: full,
+          totalLines: allLines.length,
+          startLine: sLine,
+          endLine: eLine,
+          summary: r.summary,
+          findings: r.findings.map(({ ruleId, category, label, start, end, severity, action }) => ({
+            ruleId,
+            category,
+            label,
+            start,
+            end,
+            severity,
+            action,
+          })),
+          ...(r.error ? { error: r.error } : {}),
+          ...(!blocked && r.output !== undefined ? { output: r.output } : {}),
+        },
+        blocked,
+      );
+    } catch (e) {
+      return text({ status: "error", error: (e as Error).message }, true);
+    }
+  },
+);
 
 server.tool(
   "list_detection_rules",
@@ -227,7 +284,7 @@ if (admin) {
 }
 
 server.tool("get_server_status", "Server status.", {}, async () =>
-  text({ name: "dont-leak", version: "1.1.0", admin, config: configPath() }),
+  text({ name: "dont-leak", version: "1.2.0", admin, config: configPath(), vault: getVaultStatus() }),
 );
 
 // ---- Safe MCP Resources (metadata only, never sensitive values) ----
@@ -236,7 +293,7 @@ const resJson = (uri: string, data: unknown) => ({
 });
 
 server.resource("status", "sanitizer://status", async (uri) =>
-  resJson(uri.href, { name: "dont-leak", version: "1.1.0", admin, config: configPath() }),
+  resJson(uri.href, { name: "dont-leak", version: "1.2.0", admin, config: configPath(), vault: getVaultStatus() }),
 );
 
 server.resource("policies", "sanitizer://policies", async (uri) =>

@@ -48,6 +48,10 @@ export interface Policy {
   enabled: Record<Category, boolean>;
   /** Active country profiles for PII detectors. */
   countryProfiles: CountryProfile[];
+  /** Contextual Shannon entropy detector for unstructured random tokens/keys. */
+  entropyDetection: boolean;
+  /** Emit unique reversible tokens (<LABEL_VXXXXXX>) for local encrypted vault storage. */
+  reversibleTokenization: boolean;
   failMode: "closed" | "open";
   maxInputBytes: number;
 }

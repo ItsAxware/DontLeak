@@ -34,6 +34,35 @@ npx -y dont-leak-mcp dashboard
 
 Pass `"--allow-admin"` in `args` only if you explicitly want the AI client to add, update, or remove custom regex rules, blocked words, and allowlist exclusions.
 
+### Automatic Interception (Zero Manual Tool Calls)
+
+Because standard MCP servers are passive tools, Don't Leak also provides three local interception layers so every new session filters automatically before raw secrets reach the model:
+
+1. **Agent Lifecycle Hooks (Antigravity, Claude Code, Cursor)**:
+   ```bash
+   # Install pre-prompt and pre-tool hooks in the current workspace (or add --global)
+   npx -y dont-leak-mcp setup-hooks --target all --strict-prompt
+   ```
+   Blocks restricted prompts and raw `.env` / private-key reads locally before the model is invoked, directing the agent to call `read_sanitized_file` instead.
+2. **Safe Local File Reader (`read_sanitized_file`)**:
+   MCP tool that reads `.env`, logs, and configs in-process and returns only sanitized text to the AI client.
+3. **Local LLM HTTP Proxy (`dont-leak-mcp proxy`)**:
+   ```bash
+   npx -y dont-leak-mcp proxy --port 8787
+   # Route SDKs/apps through:
+   # OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1
+   # ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic
+   ```
+
+### Human-Only Encrypted Token Vault (Optional)
+
+Enable reversible `<LABEL_VXXXXXX>` tokens encrypted locally with hybrid `RSA-OAEP-256` + ephemeral `AES-256-GCM` (`vault.db`). Headless MCP, Hooks, and Proxy seal tokens using only the public key; restoring original values (`detokenize`) always requires the human admin password via CLI or Dashboard and is never exposed to AI Agents:
+
+```bash
+npx -y dont-leak-mcp vault init
+npx -y dont-leak-mcp detokenize ./ai-response.txt
+```
+
 ## Architecture
 
 - **`packages/core`**: Shared detection, deterministic overlap resolution, output validation, RE2-WASM custom rule compiler, and accuracy/throughput benchmark corpus.
@@ -89,6 +118,8 @@ policy:
   name: default
   failMode: closed
   maxInputBytes: 1000000
+  entropyDetection: true
+  reversibleTokenization: false
   countryProfiles:
     - id
     - us
@@ -131,16 +162,16 @@ Note: `allowlist` entries (`literal`, `@domain` suffix, or `regex` RE2) skip `wa
 
 ## Measured Benchmark (`pnpm benchmark`)
 
-Evaluated locally on Node.js `v26.14.0` (Windows x64) across the 41-case structured positive + lookalike negative test corpus (`packages/core/src/benchmark.ts`) and a `1.00 MB` (`1,050,184` bytes) mixed sanitization + output-validation payload:
+Evaluated locally on Node.js `v26.14.0` (Windows x64) across the 46-case structured positive + lookalike negative test corpus (`packages/core/src/benchmark.ts`, including contextual Shannon entropy) and a `1.00 MB` (`1,048,815` bytes) mixed sanitization + output-validation payload:
 
 | Metric | Measured Value |
 |---|---|
-| Structured corpus cases | `41` (`27` positive spans, `14` hard-negative lookalikes) |
-| Precision (corpus) | `1.0000` (`TP = 27`, `FP = 0`) |
+| Structured corpus cases | `46` (`29` positive spans, `17` hard-negative lookalikes) |
+| Precision (corpus) | `1.0000` (`TP = 29`, `FP = 0`) |
 | Recall (corpus) | `1.0000` (`FN = 0`) |
-| False-positive rate (lookalike negatives) | `0.0000` (`TN = 14`) |
-| `1 MB` sanitize + output validation time | `377.62 ms` (`2.65 MB/s`) |
-| Heap delta during `1 MB` pass | `8.54 MB` |
+| False-positive rate (lookalike negatives) | `0.0000` (`TN = 17`) |
+| `1 MB` sanitize + output validation time | `311.66 ms` (`3.21 MB/s`) |
+| Heap delta during `1 MB` pass | `6.88 MB` |
 
 Re-run anytime on your hardware with `pnpm benchmark`.
 

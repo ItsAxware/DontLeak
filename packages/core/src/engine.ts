@@ -1,4 +1,4 @@
-import { PII_RULES, SECRET_RULES } from "./rules.js";
+import { NON_SECRET_KEY_PREFIX, PII_RULES, SECRET_RULES } from "./rules.js";
 import {
   ALL_COUNTRY_PROFILES,
   type Action,
@@ -15,11 +15,20 @@ export const DEFAULT_POLICY: Policy = {
   actions: { pii: "redact", secret: "redact", custom_regex: "redact", blocked_words: "block" },
   enabled: { pii: true, secret: true, custom_regex: true, blocked_words: true },
   countryProfiles: [...ALL_COUNTRY_PROFILES],
+  entropyDetection: true,
+  reversibleTokenization: false,
   failMode: "closed",
   maxInputBytes: 1_000_000,
 };
 
 const RANK: Record<Action, number> = { warn: 0, mask: 1, redact: 2, block: 3 };
+
+export interface SanitizeCallOptions {
+  /** Custom token factory (e.g. <EMAIL_V8F2A1B> for reversible vault); receives label, category, and 1-based index. */
+  makeToken?: (label: string, category: Category, index: number) => string;
+  /** Invoked only after sanitization and output validation succeed. */
+  onRedacted?: (entries: Array<{ token: string; value: string; label: string; category: Category }>) => void;
+}
 
 export interface BlockedWord {
   value: string;
@@ -146,6 +155,7 @@ export function detect(
 
   for (const rule of rules) {
     if (!policy.enabled[rule.category]) continue;
+    if (rule.id === "secret.entropy" && policy.entropyDetection === false) continue;
     if (rule.profiles && !rule.profiles.some((p) => activeProfiles.has(p))) continue;
 
     const re =
@@ -159,6 +169,7 @@ export function detect(
         : rule.pattern;
 
     for (const m of execAll(re, text)) {
+      if (rule.id === "secret.entropy" && m[1] && NON_SECRET_KEY_PREFIX.test(m[1])) continue;
       let start = m.index ?? 0;
       let value = m[0];
       if (rule.group !== undefined) {
@@ -217,10 +228,20 @@ function mask(v: string): string {
   return "*".repeat(v.length - 4) + v.slice(-4);
 }
 
-function apply(text: string, findings: Finding[]): { output: string; emittedTokens: Set<string> } {
+function apply(
+  text: string,
+  findings: Finding[],
+  policy: Policy,
+  callOpts?: SanitizeCallOptions,
+): {
+  output: string;
+  emittedTokens: Set<string>;
+  redacted: Array<{ token: string; value: string; label: string; category: Category }>;
+} {
   const counters = new Map<string, number>();
   const seen = new Map<string, string>();
   const emittedTokens = new Set<string>();
+  const redacted: Array<{ token: string; value: string; label: string; category: Category }> = [];
   let out = "";
   let pos = 0;
   for (const f of findings) {
@@ -239,15 +260,25 @@ function apply(text: string, findings: Finding[]): { output: string; emittedToke
       if (!ph) {
         const n = (counters.get(f.label) ?? 0) + 1;
         counters.set(f.label, n);
-        ph = f.category === "secret" ? `<SECRET_${f.label}>` : `<${f.label}_${String(n).padStart(3, "0")}>`;
+        if (callOpts?.makeToken) {
+          ph = callOpts.makeToken(f.label, f.category, n);
+        } else if (policy.reversibleTokenization) {
+          ph =
+            f.category === "secret"
+              ? `<SECRET_${f.label}_${String(n).padStart(3, "0")}>`
+              : `<${f.label}_${String(n).padStart(3, "0")}>`;
+        } else {
+          ph = f.category === "secret" ? `<SECRET_${f.label}>` : `<${f.label}_${String(n).padStart(3, "0")}>`;
+        }
         seen.set(key, ph);
+        redacted.push({ token: ph, value, label: f.label, category: f.category });
       }
       out += ph;
       emittedTokens.add(ph);
     }
     pos = f.end;
   }
-  return { output: out + text.slice(pos), emittedTokens };
+  return { output: out + text.slice(pos), emittedTokens, redacted };
 }
 
 export function summarize(findings: Finding[]): Record<string, number> {
@@ -276,14 +307,14 @@ export function createEngine(opts: EngineOptions = {}) {
     }
   }
 
-  function sanitize(input: string): SanitizeResult {
+  function sanitize(input: string, callOpts?: SanitizeCallOptions): SanitizeResult {
     const text = input.normalize("NFC");
     const scanned = scan(text);
     if (scanned.status === "error") return policy.failMode === "closed" ? scanned : { ...scanned, output: input };
     if (scanned.status === "clean") return { ...scanned, output: text };
     if (scanned.findings.some((f) => f.action === "block")) return { ...scanned, status: "blocked" };
 
-    const { output, emittedTokens } = apply(text, scanned.findings);
+    const { output, emittedTokens, redacted } = apply(text, scanned.findings, policy, callOpts);
     // Output validation: nothing blocking/redactable may remain unless it is one of our emitted placeholders.
     const remaining = detect(output, rules, policy, allowlist).filter((f) => {
       if (f.action !== "redact" && f.action !== "block") return false;
@@ -294,6 +325,9 @@ export function createEngine(opts: EngineOptions = {}) {
       return policy.failMode === "closed"
         ? { status: "error", findings: scanned.findings, summary: scanned.summary, error: "output validation failed" }
         : { ...scanned, output };
+    }
+    if (callOpts?.onRedacted && redacted.length > 0) {
+      callOpts.onRedacted(redacted);
     }
     return { ...scanned, output };
   }

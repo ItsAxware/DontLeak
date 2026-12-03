@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -117,5 +117,46 @@ describe("storage", () => {
     expect(ov.byLabel).toEqual({ EMAIL: 2 });
     expect(ov.hourly).toHaveLength(24);
     expect(s.recentAudit(1)[0]).toMatchObject({ source: "dashboard", status: "clean" });
+  });
+
+  it("encrypted token vault seals headlessly, hides plaintext on disk, survives password rotation, and detokenizes only with admin password", () => {
+    s.setPassword("vault-admin-pass-99");
+    const st0 = s.initVault("vault-admin-pass-99");
+    expect(st0.initialized).toBe(true);
+
+    s.updatePolicy({
+      reversibleTokenization: true,
+      actions: { pii: "redact", secret: "redact", custom_regex: "redact", blocked_words: "block" },
+    });
+
+    const r = s.executeProtection(
+      "Reach alice.vault@corp.id with CLOUDFLARE_TUNNEL_TOKEN=9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3",
+      "mcp",
+      "sanitize",
+    );
+    expect(r.status).toBe("sanitized");
+    expect(r.output).toMatch(/<EMAIL_V[0-9A-F]{6}>/);
+    expect(r.output).toMatch(/<SECRET_HIGH_ENTROPY_SECRET_V[0-9A-F]{6}>/);
+
+    // Verify raw disk bytes of vault.db and audit.db contain zero plaintext values.
+    const rawVaultBytes = readFileSync(join(tempRoot, "vault.db")).toString("latin1");
+    const rawAuditBytes = readFileSync(join(tempRoot, "audit.db")).toString("latin1");
+    expect(rawVaultBytes).not.toContain("alice.vault@corp.id");
+    expect(rawVaultBytes).not.toContain("9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3");
+    expect(rawAuditBytes).not.toContain("alice.vault@corp.id");
+
+    expect(() => s.detokenizeText(r.output!, "wrong-password")).toThrow(/salah/);
+
+    // Rotate password and verify existing sealed tokens still decrypt!
+    s.rotatePassword("vault-admin-pass-99", "rotated-admin-pass-88");
+    const detok = s.detokenizeText(`${r.output!} and <EMAIL_V000000>`, "rotated-admin-pass-88");
+    expect(detok.output).toBe(
+      "Reach alice.vault@corp.id with CLOUDFLARE_TUNNEL_TOKEN=9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3 and <EMAIL_V000000>",
+    );
+    expect(detok.restoredCount).toBe(2);
+    expect(detok.missingTokens).toEqual(["<EMAIL_V000000>"]);
+
+    expect(s.purgeVault("rotated-admin-pass-88").deleted).toBe(2);
+    expect(s.getVaultStatus().count).toBe(0);
   });
 });
