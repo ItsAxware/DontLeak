@@ -210,7 +210,7 @@ describe("cli commands, lifecycle hooks, vault CLI, and HTTP proxy", () => {
     const claudeCfg = JSON.parse(readFileSync(join(ws, ".claude", "settings.json"), "utf8"));
     expect(claudeCfg.hooks.UserPromptSubmit).toHaveLength(1);
 
-    // Dynamically import and invoke the generated OpenCode plugin with our local CLI binary!
+    // Dynamically import and invoke the generated OpenCode v2 plugin ({ id, setup(ctx) })!
     const liveWs = mkdtempSync(join(tmpdir(), "dllive-"));
     installAgentHooks({
       target: "opencode,omp",
@@ -218,12 +218,33 @@ describe("cli commands, lifecycle hooks, vault CLI, and HTTP proxy", () => {
       commandOverride: `"${process.execPath}" "${binPath}" hook`,
     });
     const ocMod = await import(pathToFileURL(join(liveWs, ".opencode", "plugins", "dont-leak.js")).href);
-    const ocHooks = await ocMod.default();
-    const msgOut = { parts: [{ type: "text", text: "Send to lead@corp.id" }] };
-    await ocHooks["chat.message"]({}, msgOut);
-    expect(msgOut.parts[0]!.text).toBe("Send to <EMAIL_001>");
+    expect(ocMod.default.id).toBe("dont-leak");
+    expect(typeof ocMod.default.setup).toBe("function");
+    const ocSessionHooks: Record<string, (ev: unknown) => Promise<void>> = {};
+    const ocToolHooks: Record<string, (ev: unknown) => Promise<void>> = {};
+    await ocMod.default.setup({
+      session: {
+        async hook(name: string, fn: (ev: unknown) => Promise<void>) {
+          ocSessionHooks[name] = fn;
+        },
+      },
+      tool: {
+        async hook(name: string, fn: (ev: unknown) => Promise<void>) {
+          ocToolHooks[name] = fn;
+        },
+      },
+    });
+    const promptEv = {
+      prompt: {
+        text: "Send to lead@corp.id",
+        files: [{ uri: "file:///a.md", mention: { start: 0, end: 4 } }],
+      },
+    };
+    await ocSessionHooks.prompt!(promptEv);
+    expect(promptEv.prompt.text).toBe("Send to <EMAIL_001>");
+    expect("mention" in promptEv.prompt.files[0]!).toBe(false);
     await expect(
-      ocHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: ".env" } }),
+      ocToolHooks["execute.before"]!({ tool: "read", input: { filePath: ".env" } }),
     ).rejects.toThrow(/read_sanitized_file/);
 
     // Dynamically import and invoke the generated OMP / Pi extension!

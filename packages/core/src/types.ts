@@ -1,4 +1,4 @@
-export const DONT_LEAK_VERSION = "1.2.2";
+export const DONT_LEAK_VERSION = "1.2.3";
 
 export type Severity = "low" | "medium" | "high" | "critical";
 export type Action = "warn" | "mask" | "redact" | "block";

@@ -46,7 +46,7 @@ Because standard MCP servers are passive tools, Don't Leak also provides three l
    npx -y dont-leak-mcp setup-hooks --list
    ```
    Supported targets:
-   - **`opencode`**: `.opencode/plugins/dont-leak.js` (rewrites/sanitizes `chat.message` `output.parts` in-place before sending to the LLM, and blocks `.env`/secret calls in `tool.execute.before`)
+   - **`opencode`**: `.opencode/plugins/dont-leak.js` / `~/.opencode/plugins/dont-leak.js` (OpenCode v2 `{ id, setup(ctx) }` plugin hooking `ctx.session.hook("prompt")` to sanitize prompts in-place and `ctx.tool.hook("execute.before")` to block `.env`/secret calls)
    - **`omp`** *(alias `pi`)*: `.omp/extensions/dont-leak.js` + `.omp/settings.json` (transforms/sanitizes `input` prompts and blocks sensitive `tool_call` runs in Oh My Pi / Pi coding agent)
    - **`antigravity`**: `.agents/hooks.json` (`PreInvocation` + `PreToolUse`)
    - **`claude`**: `.claude/settings.json` (`UserPromptSubmit` + `PreToolUse`)

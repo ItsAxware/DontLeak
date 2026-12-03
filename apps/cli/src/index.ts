@@ -493,7 +493,7 @@ export async function runCli(argv: string[]): Promise<number> {
     if (cleanArgs.includes("--list")) {
       console.log("Supported AI Agents for automatic hooks:");
       console.log("  antigravity  .agents/hooks.json                 (global: ~/.gemini/config/hooks.json)");
-      console.log("  opencode     .opencode/plugins/dont-leak.js     (global: ~/.config/opencode/plugins/dont-leak.js)");
+      console.log("  opencode     .opencode/plugins/dont-leak.js     (global: ~/.opencode/plugins/dont-leak.js)");
       console.log("  omp (or pi)  .omp/extensions/dont-leak.js       (global: ~/.omp/agent/extensions/dont-leak.js)");
       console.log("  claude       .claude/settings.json              (global: ~/.claude/settings.json)");
       console.log("  cursor       .cursor/hooks.json                 (global: ~/.cursor/hooks.json)");
