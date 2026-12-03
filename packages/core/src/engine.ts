@@ -24,6 +24,11 @@ export const DEFAULT_POLICY: Policy = {
 const RANK: Record<Action, number> = { warn: 0, mask: 1, redact: 2, block: 3 };
 
 export interface SanitizeCallOptions {
+  /** Shared per-request counter & value->placeholder cache (used by multi-message LLM proxy requests). */
+  tokenState?: {
+    counters: Map<string, number>;
+    seen: Map<string, string>;
+  };
   /** Custom token factory (e.g. <EMAIL_V8F2A1B> for reversible vault); receives label, category, and 1-based index. */
   makeToken?: (label: string, category: Category, index: number) => string;
   /** Invoked only after sanitization and output validation succeed. */
@@ -238,8 +243,8 @@ function apply(
   emittedTokens: Set<string>;
   redacted: Array<{ token: string; value: string; label: string; category: Category }>;
 } {
-  const counters = new Map<string, number>();
-  const seen = new Map<string, string>();
+  const counters = callOpts?.tokenState?.counters ?? new Map<string, number>();
+  const seen = callOpts?.tokenState?.seen ?? new Map<string, string>();
   const emittedTokens = new Set<string>();
   const redacted: Array<{ token: string; value: string; label: string; category: Category }> = [];
   let out = "";

@@ -56,7 +56,7 @@ export function isSensitiveSecretFilePath(rawPath: string): boolean {
 }
 
 const SHELL_READ_VERBS =
-  /\b(?:cat|type|get-content|gc|head|tail|less|more|grep|egrep|fgrep|rg|findstr|select-string)\b/i;
+  /\b(?:cat|type|get-content|gc|head|tail|less|more|grep|egrep|fgrep|rg|findstr|select-string|sed|awk|bat|strings|base64|xxd|cp|copy)\b/i;
 
 export function commandReadsSensitiveFile(cmd: string): string | null {
   if (!SHELL_READ_VERBS.test(cmd)) return null;
@@ -206,6 +206,48 @@ function detectAgentFormat(payload: Record<string, unknown>, explicit?: HookAgen
   return "cursor";
 }
 
+function failClosedHookResult(fmt: HookAgentId, errMsg: string): HookEvalResult {
+  const reason = `Don't Leak withheld execution (config/engine error: ${errMsg}).`;
+  if (fmt === "opencode") return { stdoutJson: { action: "block", reason }, exitCode: 0 };
+  if (fmt === "omp") return { stdoutJson: { block: true, reason }, exitCode: 0 };
+  if (fmt === "antigravity") {
+    return {
+      stdoutJson: {
+        injectSteps: [{ errorMessage: { userMessage: reason } }],
+        terminationBehavior: "terminate",
+      },
+      exitCode: 0,
+    };
+  }
+  if (fmt === "gemini") return { stdoutJson: { decision: "deny", reason }, exitCode: 0 };
+  if (fmt === "windsurf") return { stderrText: reason, exitCode: 2 };
+  if (fmt === "cline") return { stdoutJson: { cancel: true, errorMessage: reason }, exitCode: 0 };
+  if (fmt === "copilot") {
+    return {
+      stdoutJson: { permissionDecision: "deny", permissionDecisionReason: reason },
+      stderrText: reason,
+      exitCode: 2,
+    };
+  }
+  if (fmt === "codex") {
+    return { stdoutJson: { decision: "block", reason }, stderrText: reason, exitCode: 2 };
+  }
+  if (fmt === "claude") {
+    return {
+      stdoutJson: {
+        decision: "block",
+        reason,
+        hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: reason },
+      },
+      exitCode: 0,
+    };
+  }
+  return {
+    stdoutJson: { continue: false, permission: "deny", user_message: reason, agent_message: reason },
+    exitCode: 0,
+  };
+}
+
 export function evaluateHookPayload(
   rawStdin: string,
   opts: HookEvalOptions = {},
@@ -221,6 +263,19 @@ export function evaluateHookPayload(
   }
 
   const fmt = detectAgentFormat(payload, opts.format);
+
+  try {
+    return evaluateHookPayloadInner(payload, fmt, opts);
+  } catch (e) {
+    return failClosedHookResult(fmt, (e as Error).message);
+  }
+}
+
+function evaluateHookPayloadInner(
+  payload: Record<string, unknown>,
+  fmt: HookAgentId,
+  opts: HookEvalOptions,
+): HookEvalResult {
 
   // 1. OpenCode plugin bridge (.opencode/plugins/dont-leak.js) -> supports live prompt rewrite!
   if (fmt === "opencode") {

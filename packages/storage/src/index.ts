@@ -44,6 +44,29 @@ export const auditDbPath = (): string => process.env.DATABASE_PATH ?? join(dataD
 export const backupsDir = (): string => join(dataDir(), "backups");
 const authPath = (): string => join(dataDir(), "auth.json");
 
+/** Rejects access to Don't Leak's own config, password hash, encrypted vault keys, backups, and SQLite files. */
+export function isInternalProtectedPath(candidatePath: string): boolean {
+  const norm = (p: string) => {
+    const r = resolve(p);
+    return process.platform === "win32" ? r.toLowerCase() : r;
+  };
+  const target = norm(candidatePath);
+  const protectedFiles = [
+    configPath(),
+    authPath(),
+    auditDbPath(),
+    join(dataDir(), "vault-keys.json"),
+    join(dataDir(), "vault.db"),
+  ];
+  for (const f of protectedFiles) {
+    const nf = norm(f);
+    if (target === nf || target === `${nf}-wal` || target === `${nf}-shm`) return true;
+  }
+  const bDir = norm(backupsDir());
+  if (target === bDir || target.startsWith(bDir + sep)) return true;
+  return false;
+}
+
 function atomicWrite(targetPath: string, content: string): void {
   mkdirSync(dirname(targetPath), { recursive: true });
   const tmp = `${targetPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
@@ -423,7 +446,10 @@ export function executeProtection(
   content: string,
   source: AuditSource,
   mode: "sanitize" | "scan" = "sanitize",
-  opts: { recordAudit?: boolean } = {},
+  opts: {
+    recordAudit?: boolean;
+    tokenState?: { counters: Map<string, number>; seen: Map<string, string> };
+  } = {},
 ): SanitizeResult {
   const shouldAudit = opts.recordAudit !== false;
   const cfg = loadConfig();
@@ -437,9 +463,9 @@ export function executeProtection(
   }
 
   const useVault = Boolean(engineOpts.policy?.reversibleTokenization && isVaultInitialized());
-  const r = engine.sanitize(
-    content,
-    useVault
+  const r = engine.sanitize(content, {
+    ...(opts.tokenState ? { tokenState: opts.tokenState } : {}),
+    ...(useVault
       ? {
           makeToken: (label, cat) => {
             const hex = randomBytes(3).toString("hex").toUpperCase();
@@ -453,8 +479,8 @@ export function executeProtection(
             }
           },
         }
-      : undefined,
-  );
+      : {}),
+  });
   if (shouldAudit) audit(source, r);
   return r;
 }

@@ -66,6 +66,9 @@ export const CLI_COMMANDS = new Set([
   "proxy",
   "vault",
   "detokenize",
+  "version",
+  "--version",
+  "-v",
   "help",
   "--help",
   "-h",
@@ -386,6 +389,11 @@ export async function runCli(argv: string[]): Promise<number> {
   const cleanArgs = argv.filter((a) => a !== "--allow-admin");
   const cmd = cleanArgs[0] ?? "help";
 
+  if (cmd === "version" || cmd === "--version" || cmd === "-v") {
+    console.log("1.2.0");
+    return 0;
+  }
+
   if (cmd === "help" || cmd === "--help" || cmd === "-h") {
     printHelp();
     return 0;
@@ -432,7 +440,7 @@ export async function runCli(argv: string[]): Promise<number> {
         ? restoreFromYaml(readFileSync(target, "utf8"))
         : restoreBackup(target);
       console.log(
-        `ok: restored ${configPath()} (${res.config.rules.length} rules, ${res.config.blocked_words.length} blocked words)` +
+        `ok: restored ${configPath()} (${res.config.rules.length} rules, ${res.config.blocked_words.length} blocked words, ${res.config.allowlist.length} allowlist)` +
           (res.preRestoreBackup ? `; previous config saved as ${res.preRestoreBackup.name}` : ""),
       );
       return 0;

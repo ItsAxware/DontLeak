@@ -8,11 +8,12 @@ const cliTemp = mkdtempSync(join(tmpdir(), "dlcli-"));
 process.env.DONT_LEAK_CONFIG = join(cliTemp, "config.yaml");
 const { addAllowlist, addRule, addWord, executeProtection, listBackups, loadConfig, recentAudit } =
   await import("@dont-leak/storage");
-const { evaluateHookPayload, handleProxyRequest, installAgentHooks, runCli, runDiagnostics } =
+const { evaluateHookPayload, handleProxyRequest, installAgentHooks, runCli, runDiagnostics, sanitizeLlmJsonBody } =
   await import("../src/index.js");
 
 describe("cli commands, lifecycle hooks, vault CLI, and HTTP proxy", () => {
-  it("non-interactive setup preserves existing rules & allowlist and doctor succeeds", async () => {
+  it("non-interactive setup preserves existing rules & allowlist, --version works, and doctor succeeds", async () => {
+    expect(await runCli(["--version"])).toBe(0);
     addRule({ id: "keep-me", label: "KEEP", pattern: "KEEP-[0-9]+" });
     addAllowlist({ value: "@example.com", kind: "literal" });
     expect(await runCli(["setup", "--yes"])).toBe(0);
@@ -71,10 +72,28 @@ describe("cli commands, lifecycle hooks, vault CLI, and HTTP proxy", () => {
       evaluateHookPayload(
         JSON.stringify({
           hookEventName: "PreToolUse",
-          toolCall: { name: "run_command", args: { CommandLine: "cat .env.production" } },
+          toolCall: { name: "run_command", args: { CommandLine: "base64 .env.production" } },
         }),
       ).stdoutJson,
     ).toMatchObject({ decision: "deny" });
+
+    // Corrupt config.yaml -> hooks fail closed across Gemini CLI, Windsurf, and OpenCode!
+    const goodYaml = readFileSync(process.env.DONT_LEAK_CONFIG!, "utf8");
+    writeFileSync(process.env.DONT_LEAK_CONFIG!, "rules:\n  - { id: bad, pattern: '(?=broken)' }", "utf8");
+    try {
+      expect(
+        evaluateHookPayload(JSON.stringify({ hook_event_name: "BeforeAgent", prompt: "hello" })).stdoutJson,
+      ).toMatchObject({ decision: "deny" });
+      expect(
+        evaluateHookPayload(JSON.stringify({ agent_action_name: "pre_user_prompt", tool_info: { user_prompt: "hi" } }))
+          .exitCode,
+      ).toBe(2);
+      expect(
+        evaluateHookPayload(JSON.stringify({ event: "chat.message", text: "hi" }), { format: "opencode" }).stdoutJson,
+      ).toMatchObject({ action: "block" });
+    } finally {
+      writeFileSync(process.env.DONT_LEAK_CONFIG!, goodYaml, "utf8");
+    }
 
     // Claude Code & Cursor hook formats
     expect(
@@ -331,5 +350,22 @@ describe("cli commands, lifecycle hooks, vault CLI, and HTTP proxy", () => {
     expect(blockRes.status).toBe(422);
     expect(upstreamHits).toBe(2);
     expect(recentAudit(5).some((row) => row.source === "proxy")).toBe(true);
+
+    // Multi-turn messages[] share consistent per-request token mapping (same value -> same token, distinct value -> distinct token)
+    const multi = sanitizeLlmJsonBody({
+      messages: [
+        { role: "user", content: "First contact alice@corp.id" },
+        { role: "assistant", content: "Checking bob@corp.id" },
+        { role: "user", content: "Confirm with alice@corp.id again" },
+      ],
+    });
+    const mArr = multi.sanitizedBody.messages as Array<{ content: string }>;
+    const tokAlice1 = mArr[0]!.content.match(/<EMAIL_[A-Z0-9]+>/)?.[0];
+    const tokBob = mArr[1]!.content.match(/<EMAIL_[A-Z0-9]+>/)?.[0];
+    const tokAlice2 = mArr[2]!.content.match(/<EMAIL_[A-Z0-9]+>/)?.[0];
+    expect(tokAlice1).toBeTruthy();
+    expect(tokBob).toBeTruthy();
+    expect(tokAlice1).toBe(tokAlice2);
+    expect(tokAlice1).not.toBe(tokBob);
   });
 });

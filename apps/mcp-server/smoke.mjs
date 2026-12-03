@@ -38,6 +38,8 @@ assert.equal(safeFile.status, "sanitized");
 assert(safeFile.output.includes("ADMIN_EMAIL=<EMAIL_001>"));
 assert(safeFile.output.includes("CLOUDFLARE_TUNNEL_TOKEN=<SECRET_HIGH_ENTROPY_SECRET>"));
 assert(!safeFile.output.includes("9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3"));
+const blockedInternal = await s.call("read_sanitized_file", { path: env.DONT_LEAK_CONFIG });
+assert.equal(blockedInternal.status, "blocked");
 assert.equal((await s.call("test_regex_rule", { pattern: "EMP-\\d+", sample: "EMP-1 EMP-22" })).count, 2);
 assert.equal((await s.call("get_sanitization_report", {})).scans, 2);
 await s.c.close();

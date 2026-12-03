@@ -40,12 +40,19 @@ interface PayloadScanState {
   error?: string;
   findings: Finding[];
   summary: Record<string, number>;
+  tokenState: {
+    counters: Map<string, number>;
+    seen: Map<string, string>;
+  };
 }
 
 function sanitizeTextSegment(text: string, state: PayloadScanState): string {
   if (!text) return text;
   state.scannedSegments += 1;
-  const r: SanitizeResult = executeProtection(text, "proxy", "sanitize", { recordAudit: false });
+  const r: SanitizeResult = executeProtection(text, "proxy", "sanitize", {
+    recordAudit: false,
+    tokenState: state.tokenState,
+  });
   for (const f of r.findings) state.findings.push(f);
   for (const [k, v] of Object.entries(r.summary)) {
     state.summary[k] = (state.summary[k] ?? 0) + v;
@@ -83,6 +90,10 @@ export function sanitizeLlmJsonBody(
     blocked: false,
     findings: [],
     summary: {},
+    tokenState: {
+      counters: new Map<string, number>(),
+      seen: new Map<string, string>(),
+    },
   };
   const next: Record<string, unknown> = { ...body };
 

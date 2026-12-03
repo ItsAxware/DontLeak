@@ -19,6 +19,7 @@ import {
   configPath,
   executeProtection,
   getVaultStatus,
+  isInternalProtectedPath,
   loadConfig,
   overview,
   removeAllowlist,
@@ -101,6 +102,12 @@ server.tool(
   async ({ path: rawPath, start_line, end_line }) => {
     try {
       const full = resolve(rawPath);
+      if (isInternalProtectedPath(full)) {
+        return text(
+          { status: "blocked", error: "Access to Don't Leak internal config, auth, and vault files is denied." },
+          true,
+        );
+      }
       if (!existsSync(full) || !statSync(full).isFile()) {
         return text({ status: "error", error: "File not found or not a regular file." }, true);
       }
