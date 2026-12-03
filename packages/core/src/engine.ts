@@ -1,0 +1,203 @@
+import { PII_RULES, SECRET_RULES } from "./rules.js";
+import type { Action, Category, Finding, Policy, Rule, SanitizeResult } from "./types.js";
+
+export const DEFAULT_POLICY: Policy = {
+  name: "default",
+  actions: { pii: "redact", secret: "redact", custom_regex: "redact", blocked_words: "block" },
+  enabled: { pii: true, secret: true, custom_regex: true, blocked_words: true },
+  failMode: "closed",
+  maxInputBytes: 1_000_000,
+};
+
+const RANK: Record<Action, number> = { warn: 0, mask: 1, redact: 2, block: 3 };
+
+export interface BlockedWord {
+  value: string;
+  match?: "whole_word" | "phrase" | "exact";
+  action?: Action;
+}
+
+export interface EngineOptions {
+  policy?: Policy;
+  rules?: Rule[];
+  blockedWords?: BlockedWord[];
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function blockedWordRules(words: BlockedWord[]): Rule[] {
+  return words
+    .filter((w) => w.value.trim().length > 0)
+    .map((w, i) => {
+      const body = escapeRe(w.value.normalize("NFKC")).replace(/\s+/g, "\\s+");
+      const src = w.match === "exact" ? body : `(?<![\\p{L}\\p{N}_])${body}(?![\\p{L}\\p{N}_])`;
+      return {
+        id: `blocked_words.${i}`, category: "blocked_words" as Category, label: "BLOCKED_WORD",
+        severity: "high" as const, action: w.action,
+        pattern: new RegExp(src, w.match === "exact" ? "gu" : "giu"),
+      };
+    });
+}
+
+export function execAll(re: Pick<RegExp, "lastIndex" | "exec">, text: string): RegExpExecArray[] {
+  const matches: RegExpExecArray[] = [];
+  // re2-wasm re-encodes text.slice(lastIndex) into UTF-8 WASM memory on every match; windowing large inputs avoids O(N*M) copies.
+  if (!(re instanceof RegExp) && text.length > 32_768) {
+    const step = 30_720;
+    const windowSize = 32_768;
+    const seenStarts = new Set<number>();
+    for (let offset = 0; offset < text.length; offset += step) {
+      const slice = text.slice(offset, offset + windowSize);
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(slice)) !== null) {
+        const absIndex = offset + (m.index ?? 0);
+        if (!seenStarts.has(absIndex)) {
+          seenStarts.add(absIndex);
+          m.index = absIndex;
+          matches.push(m);
+        }
+        if (m[0].length === 0) re.lastIndex++;
+      }
+    }
+    return matches;
+  }
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    matches.push(m);
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  return matches;
+}
+
+export function detect(text: string, rules: Rule[], policy: Policy): Finding[] {
+  const out: Finding[] = [];
+  for (const rule of rules) {
+    if (!policy.enabled[rule.category]) continue;
+    const re = rule.pattern instanceof RegExp
+      ? new RegExp(rule.pattern.source, rule.group !== undefined && !rule.pattern.flags.includes("d") ? rule.pattern.flags + "d" : rule.pattern.flags)
+      : rule.pattern;
+    for (const m of execAll(re, text)) {
+      let start = m.index ?? 0;
+      let value = m[0];
+      if (rule.group !== undefined) {
+        const g = m[rule.group];
+        if (g === undefined) continue;
+        const idx = (m as RegExpExecArray & { indices?: [number, number][] }).indices?.[rule.group];
+        start = idx ? idx[0] : start + m[0].lastIndexOf(g);
+        value = g;
+      }
+      if (value.length === 0) continue;
+      if (rule.validate && !rule.validate(value)) continue;
+      out.push({
+        ruleId: rule.id, category: rule.category, label: rule.label,
+        start, end: start + value.length, severity: rule.severity,
+        confidence: rule.validate ? 0.9 : 0.8,
+        action: rule.action ?? policy.actions[rule.category],
+      });
+    }
+  }
+  return out;
+}
+
+/** Deterministic overlap resolution: strictest action, then longest, then earliest rule order. */
+export function resolveOverlaps(findings: Finding[]): Finding[] {
+  const sorted = [...findings].sort(
+    (a, b) => a.start - b.start || RANK[b.action] - RANK[a.action] || b.end - a.end,
+  );
+  const out: Finding[] = [];
+  for (const f of sorted) {
+    const last = out[out.length - 1];
+    if (last && f.start < last.end) {
+      if (RANK[f.action] > RANK[last.action] || (RANK[f.action] === RANK[last.action] && f.end > last.end && f.start === last.start)) {
+        out[out.length - 1] = { ...f, start: Math.min(f.start, last.start), end: Math.max(f.end, last.end) };
+      } else if (f.end > last.end) {
+        last.end = f.end;
+      }
+      continue;
+    }
+    out.push({ ...f });
+  }
+  return out;
+}
+
+function mask(v: string): string {
+  if (v.length <= 4) return "*".repeat(v.length);
+  return "*".repeat(v.length - 4) + v.slice(-4);
+}
+
+function apply(text: string, findings: Finding[]): string {
+  const counters = new Map<string, number>();
+  const seen = new Map<string, string>();
+  let out = "";
+  let pos = 0;
+  for (const f of findings) {
+    out += text.slice(pos, f.start);
+    const value = text.slice(f.start, f.end);
+    if (f.action === "warn") out += value;
+    else if (f.action === "mask") out += mask(value);
+    else {
+      const key = `${f.label}\0${value}`;
+      let ph = seen.get(key);
+      if (!ph) {
+        const n = (counters.get(f.label) ?? 0) + 1;
+        counters.set(f.label, n);
+        ph = f.category === "secret" ? `<SECRET_${f.label}>` : `<${f.label}_${String(n).padStart(3, "0")}>`;
+        seen.set(key, ph);
+      }
+      out += ph;
+    }
+    pos = f.end;
+  }
+  return out + text.slice(pos);
+}
+
+export function summarize(findings: Finding[]): Record<string, number> {
+  const s: Record<string, number> = {};
+  for (const f of findings) s[f.label] = (s[f.label] ?? 0) + 1;
+  return s;
+}
+
+export function createEngine(opts: EngineOptions = {}) {
+  const policy = opts.policy ?? DEFAULT_POLICY;
+  const rules = [...PII_RULES, ...SECRET_RULES, ...(opts.rules ?? []), ...blockedWordRules(opts.blockedWords ?? [])];
+
+  function scan(text: string): SanitizeResult {
+    try {
+      if (Buffer.byteLength(text, "utf8") > policy.maxInputBytes) throw new Error("input exceeds maxInputBytes");
+      const findings = resolveOverlaps(detect(text.normalize("NFC"), rules, policy));
+      return {
+        status: findings.length ? "sanitized" : "clean",
+        findings, summary: summarize(findings),
+      };
+    } catch (e) {
+      // Never report "clean" when a check failed.
+      return { status: "error", findings: [], summary: {}, error: (e as Error).message };
+    }
+  }
+
+  function sanitize(input: string): SanitizeResult {
+    const text = input.normalize("NFC");
+    const scanned = scan(text);
+    if (scanned.status === "error") return policy.failMode === "closed" ? scanned : { ...scanned, output: input };
+    if (scanned.status === "clean") return { ...scanned, output: text };
+    if (scanned.findings.some((f) => f.action === "block")) return { ...scanned, status: "blocked" };
+
+    const output = apply(text, scanned.findings);
+    // Output validation: nothing blocking/redactable may remain.
+    const remaining = detect(output, rules, policy).filter(
+      (f) =>
+        (f.action === "redact" || f.action === "block") &&
+        !/^<[A-Z0-9_]+>$/.test(output.slice(f.start, f.end)), // our own placeholders
+    );
+    if (remaining.length) {
+      return policy.failMode === "closed"
+        ? { status: "error", findings: scanned.findings, summary: scanned.summary, error: "output validation failed" }
+        : { ...scanned, output };
+    }
+    return { ...scanned, output };
+  }
+
+  return { scan, sanitize, rules };
+}

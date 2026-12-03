@@ -1,0 +1,107 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+
+process.env.DONT_LEAK_CONFIG = join(mkdtempSync(join(tmpdir(), "dld-")), "config.yaml");
+const { createApp } = await import("../server/app.js");
+
+const BOOT = "init-secret-code";
+const app = createApp({ allowedHosts: ["localhost:3000"], bootstrapCode: BOOT });
+
+let cookie = "";
+let csrf = "";
+
+async function req(
+  path: string,
+  init: RequestInit = {},
+  opts: { host?: string; origin?: string; withCsrf?: boolean; withCookie?: boolean } = {},
+) {
+  const host = opts.host ?? "localhost:3000";
+  const headers: Record<string, string> = {
+    host,
+    "content-type": "application/json",
+    ...(opts.origin ? { origin: opts.origin } : {}),
+    ...(opts.withCookie !== false && cookie ? { cookie } : {}),
+    ...(opts.withCsrf !== false && csrf ? { "x-csrf-token": csrf } : {}),
+    ...((init.headers as Record<string, string>) ?? {}),
+  };
+  const res = await app.request("http://x" + path, { ...init, headers });
+  const setCookieHeader = res.headers.get("set-cookie");
+  if (setCookieHeader) {
+    cookie = setCookieHeader.split(";")[0]!;
+  }
+  return res;
+}
+
+const post = (path: string, body: unknown, opts?: Parameters<typeof req>[2]) =>
+  req(path, { method: "POST", body: JSON.stringify(body) }, opts);
+
+describe("dashboard api with scrypt session + CSRF", () => {
+  it("blocks unauthenticated access, bad hosts, and cross-site origins, while /api/health is public", async () => {
+    expect((await req("/api/health")).status).toBe(200);
+    expect((await req("/api/status")).status).toBe(401);
+    expect((await req("/api/auth/session", {}, { host: "evil.com" })).status).toBe(403);
+    expect((await post("/api/auth/setup", { bootstrapCode: BOOT, password: "valid-password-123" }, { origin: "http://evil.com" })).status).toBe(403);
+
+    const s0 = await (await req("/api/auth/session")).json();
+    expect(s0).toEqual({ authenticated: false, setupRequired: true });
+  });
+
+  it("initializes admin password with bootstrap code, enforces CSRF, and supports logout/login", async () => {
+    expect((await post("/api/auth/setup", { bootstrapCode: "wrong", password: "valid-password-123" })).status).toBe(401);
+
+    const setupRes = await post("/api/auth/setup", { bootstrapCode: BOOT, password: "valid-password-123" });
+    expect(setupRes.status).toBe(200);
+    csrf = (await setupRes.json()).csrf;
+    expect(csrf).toBeTruthy();
+
+    // Setup cannot be run a second time.
+    expect((await post("/api/auth/setup", { bootstrapCode: BOOT, password: "another-password" })).status).toBe(403);
+
+    // Mutating call without CSRF fails with 403.
+    expect((await post("/api/playground", { content: "test" }, { withCsrf: false })).status).toBe(403);
+
+    // Logout + re-login with scrypt password.
+    expect((await post("/api/auth/logout", {})).status).toBe(200);
+    expect((await req("/api/status")).status).toBe(401);
+    expect((await post("/api/auth/login", { password: "wrong-password" })).status).toBe(401);
+
+    const loginRes = await post("/api/auth/login", { password: "valid-password-123" });
+    expect(loginRes.status).toBe(200);
+    csrf = (await loginRes.json()).csrf;
+    expect((await req("/api/status")).status).toBe(200);
+  });
+
+  it("playground uses shared engine and audits without storing sensitive content", async () => {
+    const r = await (await post("/api/playground", { content: "mail a@b.co" })).json();
+    expect(r.output).toBe("mail <EMAIL_001>");
+    const a = JSON.stringify(await (await req("/api/audit")).json());
+    expect(a).toContain("dashboard");
+    expect(a).not.toContain("a@b.co");
+    expect((await (await req("/api/overview")).json()).scans).toBe(1);
+  });
+
+  it("rules CRUD, RE2 live test, blocked words, and policy update work end-to-end", async () => {
+    expect((await post("/api/rules", { id: "emp", label: "EMP", pattern: "EMP-[0-9]{6}" })).status).toBe(200);
+    expect((await (await post("/api/rules/test", { pattern: "EMP-[0-9]{6}", sample: "id EMP-123456" })).json()).count).toBe(1);
+    expect((await (await post("/api/playground", { content: "EMP-123456" })).json()).output).toBe("<EMP_001>");
+    expect((await post("/api/rules", { id: "bad", pattern: "(?=x)" })).status).toBe(400);
+    expect((await req("/api/rules/emp", { method: "DELETE" })).status).toBe(200);
+
+    const polRes = await req("/api/policy", { method: "PUT", body: JSON.stringify({ failMode: "closed", actions: { pii: "mask", secret: "redact", custom_regex: "redact", blocked_words: "block" } }) });
+    expect(polRes.status).toBe(200);
+    expect((await (await post("/api/playground", { content: "a@b.co" })).json()).output).toBe("**b.co");
+
+    const snapRes = await post("/api/config/backup", { tag: "ui" });
+    expect(snapRes.status).toBe(200);
+    const snapName = (await snapRes.json()).backup.name as string;
+
+    await req("/api/policy", { method: "PUT", body: JSON.stringify({ actions: { pii: "redact", secret: "redact", custom_regex: "redact", blocked_words: "block" } }) });
+    expect((await (await post("/api/playground", { content: "a@b.co" })).json()).output).toBe("<EMAIL_001>");
+
+    expect((await post("/api/config/restore", { name: "../bad.yaml" })).status).toBe(400);
+    expect((await post("/api/config/restore", { name: snapName })).status).toBe(200);
+    expect((await (await post("/api/playground", { content: "a@b.co" })).json()).output).toBe("**b.co");
+  });
+});

@@ -1,0 +1,262 @@
+#!/usr/bin/env node
+import { CLI_COMMANDS, runCli } from "@dont-leak/cli";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  PII_RULES,
+  SECRET_RULES,
+  createEngine,
+  execAll,
+  makeRe2,
+  toEngineOptions,
+  type SanitizeResult,
+} from "@dont-leak/core";
+import { z } from "zod";
+import {
+  addRule,
+  addWord,
+  audit,
+  configPath,
+  loadConfig,
+  overview,
+  removeRule,
+  removeWord,
+  resolvedPolicy,
+  setRuleEnabled,
+} from "@dont-leak/storage";
+
+const firstNonFlag = process.argv.slice(2).find((a) => a !== "--allow-admin");
+if (firstNonFlag && CLI_COMMANDS.has(firstNonFlag)) {
+  const exitCode = await runCli(process.argv.slice(2));
+  process.exit(exitCode);
+}
+
+const admin = process.argv.includes("--allow-admin");
+const server = new McpServer({ name: "dont-leak", version: "1.0.0" });
+
+const text = (o: unknown, isError = false) => ({
+  content: [{ type: "text" as const, text: JSON.stringify(o, null, 2) }],
+  isError,
+});
+
+/** Findings carry positions/labels only, never original values. */
+function report(r: SanitizeResult, withOutput: boolean) {
+  return text(
+    {
+      status: r.status,
+      summary: r.summary,
+      findings: r.findings.map(({ ruleId, category, label, start, end, severity, action }) => ({
+        ruleId,
+        category,
+        label,
+        start,
+        end,
+        severity,
+        action,
+      })),
+      ...(r.error ? { error: r.error } : {}),
+      ...(withOutput && r.output !== undefined ? { output: r.output } : {}),
+    },
+    r.status === "error" || r.status === "blocked",
+  );
+}
+
+/** Fresh engine per call; a broken config fails closed instead of silently disabling rules. */
+function run(content: string, sanitize: boolean) {
+  try {
+    const e = createEngine(toEngineOptions(loadConfig()));
+    const r = sanitize ? e.sanitize(content) : e.scan(content);
+    audit("mcp", r);
+    return report(r, sanitize);
+  } catch (e) {
+    return text({ status: "error", error: (e as Error).message }, true);
+  }
+}
+
+const input = { content: z.string().max(1_000_000).describe("Text to check") };
+server.tool(
+  "scan_content",
+  "Detect PII, secrets, custom rules and blocked words without changing content. Returns positions only, never the values.",
+  input,
+  async ({ content }) => run(content, false),
+);
+server.tool(
+  "sanitize_content",
+  "Replace sensitive content with placeholders. Returns sanitized text, or status 'blocked'/'error' with no text when content must not be used.",
+  input,
+  async ({ content }) => run(content, true),
+);
+server.tool("redact_content", "Alias of sanitize_content.", input, async ({ content }) => run(content, true));
+
+server.tool(
+  "list_detection_rules",
+  "List custom rule ids/labels/actions and blocked-word count (word values are not shown).",
+  {},
+  async () => {
+    try {
+      const c = loadConfig();
+      return text({
+        builtin_pii: PII_RULES.length,
+        builtin_secret: SECRET_RULES.length,
+        rules: c.rules.map(({ id, label, action, severity, enabled }) => ({ id, label, action, severity, enabled })),
+        blocked_words: c.blocked_words.length,
+      });
+    } catch (e) {
+      return text({ status: "error", error: (e as Error).message }, true);
+    }
+  },
+);
+
+server.tool("list_policies", "Show the active protection policy.", {}, async () => {
+  try {
+    return text({ policy: resolvedPolicy() });
+  } catch (e) {
+    return text({ status: "error", error: (e as Error).message }, true);
+  }
+});
+
+server.tool(
+  "get_sanitization_report",
+  "Return aggregate scan and label counts from local audit metadata (never exposes sensitive values).",
+  {},
+  async () => {
+    try {
+      const ov = overview();
+      return text({ scans: ov.scans, findings: ov.findings, byStatus: ov.byStatus, byLabel: ov.byLabel });
+    } catch (e) {
+      return text({ status: "error", error: (e as Error).message }, true);
+    }
+  },
+);
+
+server.tool(
+  "test_regex_rule",
+  "Check a pattern (RE2 syntax) against a sample. Returns match count and positions only.",
+  { pattern: z.string().max(500), sample: z.string().max(10_000), case_insensitive: z.boolean().optional() },
+  async ({ pattern, sample, case_insensitive }) => {
+    try {
+      const re = makeRe2(pattern, Boolean(case_insensitive));
+      const matches = execAll(re, sample).map((m) => ({ start: m.index, end: (m.index ?? 0) + m[0].length }));
+      return text({ valid: true, count: matches.length, matches });
+    } catch (e) {
+      return text({ valid: false, error: (e as Error).message }, true);
+    }
+  },
+);
+
+if (admin) {
+  const lvl = z.enum(["low", "medium", "high", "critical"]).optional();
+  const act = z.enum(["warn", "mask", "redact", "block"]).optional();
+  const done = (fn: () => unknown) => {
+    try {
+      return text({ ok: true, ...(fn() as object) });
+    } catch (e) {
+      return text({ ok: false, error: (e as Error).message }, true);
+    }
+  };
+  server.tool(
+    "manage_detection_rules",
+    "ADMIN. op=add (needs pattern) | remove | enable | disable a custom regex rule.",
+    {
+      op: z.enum(["add", "remove", "enable", "disable"]),
+      id: z.string(),
+      label: z.string().optional(),
+      pattern: z.string().optional(),
+      case_insensitive: z.boolean().optional(),
+      severity: lvl,
+      action: act,
+    },
+    async ({ op, id, ...rest }) =>
+      done(() => {
+        const c =
+          op === "add" ? addRule({ id, ...rest }) : op === "remove" ? removeRule(id) : setRuleEnabled(id, op === "enable");
+        return { rules: c.rules.length };
+      }),
+  );
+  server.tool(
+    "manage_blocked_words",
+    "ADMIN. op=add | remove a blocked word/phrase.",
+    {
+      op: z.enum(["add", "remove"]),
+      value: z.string(),
+      group: z.string().optional(),
+      match: z.enum(["whole_word", "phrase", "exact"]).optional(),
+      action: act,
+    },
+    async ({ op, value, group, match, action }) =>
+      done(() => ({
+        blocked_words: (op === "add" ? addWord({ value, group, match, action }) : removeWord(value)).blocked_words.length,
+      })),
+  );
+}
+
+server.tool("get_server_status", "Server status.", {}, async () =>
+  text({ name: "dont-leak", version: "1.0.0", admin, config: configPath() }),
+);
+
+// ---- Safe MCP Resources (metadata only, never sensitive values) ----
+const resJson = (uri: string, data: unknown) => ({
+  contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data, null, 2) }],
+});
+
+server.resource("status", "sanitizer://status", async (uri) =>
+  resJson(uri.href, { name: "dont-leak", version: "1.0.0", admin, config: configPath() }),
+);
+
+server.resource("policies", "sanitizer://policies", async (uri) =>
+  resJson(uri.href, { active: resolvedPolicy() }),
+);
+
+server.resource("categories", "sanitizer://categories", async (uri) =>
+  resJson(uri.href, {
+    pii: PII_RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity })),
+    secret: SECRET_RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity })),
+  }),
+);
+
+server.resource("rules-summary", "sanitizer://rules/summary", async (uri) => {
+  const c = loadConfig();
+  return resJson(uri.href, {
+    customRules: c.rules.map(({ id, label, action, severity, enabled }) => ({ id, label, action, severity, enabled })),
+    blockedWordsCount: c.blocked_words.length,
+  });
+});
+
+// ---- MCP Prompts (guidance for AI clients) ----
+server.prompt(
+  "sanitize_before_sharing",
+  "Sanitize raw logs, configs, or user snippets with sanitize_content before reasoning on or sharing them.",
+  { text: z.string().describe("Raw text to sanitize first") },
+  ({ text: raw }) => ({
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text: `Call the sanitize_content tool on the following input first. Only use the returned sanitized output (if status is not 'blocked' or 'error') in your answer:\n\n${raw}`,
+        },
+      },
+    ],
+  }),
+);
+
+server.prompt(
+  "privacy_audit",
+  "Scan a file or snippet with scan_content and summarize detected PII/secret labels without repeating raw values.",
+  { text: z.string().describe("Content to audit") },
+  ({ text: raw }) => ({
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text: `Run scan_content on the text below and report only the finding counts, labels, severities, and character ranges. Never repeat any raw secret or PII value:\n\n${raw}`,
+        },
+      },
+    ],
+  }),
+);
+
+// stdio: stdout is protocol only. Logs go to stderr, never content.
+await server.connect(new StdioServerTransport());
+console.error(`dont-leak MCP ready (stdio, admin ${admin ? "on" : "off"})`);

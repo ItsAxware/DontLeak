@@ -1,0 +1,9 @@
+{
+  "name": "@dont-leak/storage",
+  "version": "0.3.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "dependencies": { "@dont-leak/core": "workspace:*" },
+  "scripts": { "test": "vitest run", "typecheck": "tsc -p tsconfig.json" }
+}

@@ -1,0 +1,28 @@
+[Unit]
+Description=Don't Leak Local Sanitization Dashboard and API
+After=network.target
+
+[Service]
+Type=simple
+User=dont-leak
+Group=dont-leak
+WorkingDirectory=/opt/dont-leak
+ExecStart=/usr/bin/env node /opt/dont-leak/apps/dashboard/dist/main.js
+Restart=always
+RestartSec=5
+
+Environment=NODE_ENV=production
+Environment=CONFIG_DIR=/etc/dont-leak
+Environment=DATA_DIR=/var/lib/dont-leak
+Environment=DATABASE_PATH=/var/lib/dont-leak/privacy.db
+Environment=DASHBOARD_HOST=127.0.0.1
+Environment=DASHBOARD_PORT=3000
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/dont-leak /etc/dont-leak
+
+[Install]
+WantedBy=multi-user.target

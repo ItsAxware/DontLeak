@@ -1,0 +1,8 @@
+node_modules
+dist
+.codegraph
+*.db
+*.tgz
+.env
+apps/mcp-server/README.md
+apps/mcp-server/LICENSE

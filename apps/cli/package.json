@@ -1,0 +1,23 @@
+{
+  "name": "@dont-leak/cli",
+  "version": "0.4.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "bin": {
+    "dont-leak": "dist/bin.js"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@clack/prompts": "^0.10.0",
+    "@dont-leak/core": "workspace:*",
+    "@dont-leak/storage": "workspace:*",
+    "re2-wasm": "^1.0.2",
+    "yaml": "^2.9.1",
+    "zod": "^3.25.0"
+  }
+}

@@ -1,0 +1,106 @@
+import type { Rule } from "./types.js";
+
+export function luhn(s: string): boolean {
+  const d = s.replace(/[\s-]/g, "");
+  if (!/^\d{13,19}$/.test(d)) return false;
+  let sum = 0;
+  for (let i = 0; i < d.length; i++) {
+    let n = Number(d[d.length - 1 - i]);
+    if (i % 2 === 1) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+  }
+  return sum % 10 === 0;
+}
+
+const ID_PROVINCES = new Set([
+  11, 12, 13, 14, 15, 16, 17, 18, 19,
+  21,
+  31, 32, 33, 34, 35, 36,
+  51, 52, 53,
+  61, 62, 63, 64, 65,
+  71, 72, 73, 74, 75, 76,
+  81, 82,
+  91, 92, 93, 94, 95, 96,
+]);
+const DAYS_IN_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/** NIK: 16 digits, real Kemendagri province code, valid day (+40 for female) & month, non-zero serial. */
+export function validNik(s: string): boolean {
+  if (!/^\d{16}$/.test(s)) return false;
+  const prov = Number(s.slice(0, 2));
+  const kab = Number(s.slice(2, 4));
+  const kec = Number(s.slice(4, 6));
+  let day = Number(s.slice(6, 8));
+  const month = Number(s.slice(8, 10));
+  const serial = Number(s.slice(12, 16));
+  if (day > 40) day -= 40;
+  const maxDay = DAYS_IN_MONTH[month] ?? 0;
+  return ID_PROVINCES.has(prov) && kab >= 1 && kec >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= maxDay && serial >= 1;
+}
+
+function validIpv4(s: string): boolean {
+  return s.split(".").every((p) => Number(p) <= 255 && String(Number(p)) === p);
+}
+
+export const PII_RULES: Rule[] = [
+  {
+    id: "pii.email", category: "pii", label: "EMAIL", severity: "medium",
+    pattern: /(?:(?<=mailto:)|(?<![:/A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g,
+  },
+  {
+    id: "pii.phone.id", category: "pii", label: "PHONE", severity: "medium",
+    pattern: /(?<![\d])(?:\+62|62|0)8[1-9]\d{7,10}(?!\d)/g,
+  },
+  {
+    id: "pii.nik", category: "pii", label: "NIK", severity: "high",
+    pattern: /(?<!\d)\d{16}(?!\d)/g, validate: validNik,
+  },
+  {
+    id: "pii.npwp", category: "pii", label: "NPWP", severity: "high",
+    pattern: /(?<!\d)\d{2}\.\d{3}\.\d{3}\.\d-\d{3}\.\d{3}(?!\d)/g,
+  },
+  {
+    id: "pii.card", category: "pii", label: "CARD", severity: "critical",
+    pattern: /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g, validate: luhn,
+  },
+  {
+    id: "pii.ipv4", category: "pii", label: "IP", severity: "low",
+    pattern: /(?<![A-Za-z\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g, validate: validIpv4,
+  },
+  {
+    id: "pii.ssn.us", category: "pii", label: "SSN", severity: "high",
+    pattern: /(?<!\d)(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)/g,
+  },
+];
+
+export const SECRET_RULES: Rule[] = [
+  { id: "secret.aws.access", category: "secret", label: "AWS_ACCESS_KEY", severity: "critical",
+    pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+  { id: "secret.github.pat", category: "secret", label: "GITHUB_TOKEN", severity: "critical",
+    pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{50,}\b/g },
+  { id: "secret.gitlab.pat", category: "secret", label: "GITLAB_TOKEN", severity: "critical",
+    pattern: /\bglpat-[A-Za-z0-9_-]{20,}\b/g },
+  { id: "secret.slack", category: "secret", label: "SLACK_TOKEN", severity: "high",
+    pattern: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g },
+  { id: "secret.stripe", category: "secret", label: "STRIPE_KEY", severity: "critical",
+    pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g },
+  { id: "secret.openai", category: "secret", label: "API_KEY", severity: "critical",
+    pattern: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/g },
+  { id: "secret.google.api", category: "secret", label: "GOOGLE_API_KEY", severity: "high",
+    pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { id: "secret.jwt", category: "secret", label: "JWT", severity: "high",
+    pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g },
+  { id: "secret.private_key", category: "secret", label: "PRIVATE_KEY", severity: "critical",
+    pattern: /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----/g },
+  { id: "secret.bearer", category: "secret", label: "BEARER_TOKEN", severity: "high",
+    pattern: /\bBearer\s+([A-Za-z0-9._~+/=-]{20,})/gd, group: 1 },
+  { id: "secret.db_url", category: "secret", label: "DB_CREDENTIAL", severity: "critical",
+    pattern: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^\s:/@]+:([^\s@]+)@/gd, group: 1 },
+  { id: "secret.assignment", category: "secret", label: "PASSWORD", severity: "high",
+    pattern: /\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["']?([^\s"',;]{6,})/gid,
+    group: 1,
+    validate: (m) => !/^(?:<[^>]+>|\*+|x+|your[_-].*|changeme|example|null|none|true|false)$/i.test(m) },
+];
