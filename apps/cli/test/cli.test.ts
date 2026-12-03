@@ -1,13 +1,14 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const cliTemp = mkdtempSync(join(tmpdir(), "dlcli-"));
 process.env.DONT_LEAK_CONFIG = join(cliTemp, "config.yaml");
 const { addAllowlist, addRule, addWord, executeProtection, listBackups, loadConfig, recentAudit } =
   await import("@dont-leak/storage");
-const { evaluateHookPayload, handleProxyRequest, runCli, runDiagnostics } =
+const { evaluateHookPayload, handleProxyRequest, installAgentHooks, runCli, runDiagnostics } =
   await import("../src/index.js");
 
 describe("cli commands, lifecycle hooks, vault CLI, and HTTP proxy", () => {
@@ -36,19 +37,19 @@ describe("cli commands, lifecycle hooks, vault CLI, and HTTP proxy", () => {
     const agyBlocked = evaluateHookPayload(
       JSON.stringify({ hookEventName: "PreInvocation", lastUserInput: "Tell me about project-omega" }),
     );
-    expect(agyBlocked.stdoutJson.terminationBehavior).toBe("terminate");
+    expect(agyBlocked.stdoutJson?.terminationBehavior).toBe("terminate");
 
     const agyPii = evaluateHookPayload(
       JSON.stringify({ hookEventName: "PreInvocation", lastUserInput: "Email user@corp.id" }),
     );
-    expect(agyPii.stdoutJson.terminationBehavior).toBeUndefined();
+    expect(agyPii.stdoutJson?.terminationBehavior).toBeUndefined();
     expect(JSON.stringify(agyPii.stdoutJson)).toContain("EMAIL");
 
     const agyStrict = evaluateHookPayload(
       JSON.stringify({ hookEventName: "PreInvocation", lastUserInput: "Email user@corp.id" }),
       { strictPrompt: true },
     );
-    expect(agyStrict.stdoutJson.terminationBehavior).toBe("terminate");
+    expect(agyStrict.stdoutJson?.terminationBehavior).toBe("terminate");
 
     // Antigravity PreToolUse: blocks .env & cat .env.local, allows .env.example
     expect(
@@ -98,16 +99,129 @@ describe("cli commands, lifecycle hooks, vault CLI, and HTTP proxy", () => {
       permission: "deny",
     });
 
-    // Idempotent setup-hooks preserving existing settings
+    // OpenCode protocol: live prompt rewrite + tool block
+    const ocSanitize = evaluateHookPayload(
+      JSON.stringify({ event: "chat.message", text: "Email user@corp.id" }),
+      { format: "opencode" },
+    );
+    expect(ocSanitize.stdoutJson).toMatchObject({ action: "sanitize", output: "Email <EMAIL_001>" });
+    expect(
+      evaluateHookPayload(
+        JSON.stringify({ event: "tool.execute.before", tool: "read", args: { filePath: "/srv/.env" } }),
+        { format: "opencode" },
+      ).stdoutJson,
+    ).toMatchObject({ action: "block" });
+
+    // OMP (Oh My Pi / Pi) protocol: prompt transform + tool_call block
+    expect(
+      evaluateHookPayload(JSON.stringify({ event: "input", text: "Email user@corp.id" }), { format: "omp" })
+        .stdoutJson,
+    ).toMatchObject({ block: false, sanitized: true, output: "Email <EMAIL_001>" });
+    expect(
+      evaluateHookPayload(
+        JSON.stringify({ event: "tool_call", toolName: "read", input: { path: ".env.local" } }),
+        { format: "omp" },
+      ).stdoutJson,
+    ).toMatchObject({ block: true });
+
+    // Gemini CLI, Windsurf (exit code 2 + stderr), Cline, GitHub Copilot, OpenAI Codex (exit code 2)
+    expect(
+      evaluateHookPayload(
+        JSON.stringify({
+          hook_event_name: "BeforeTool",
+          tool_name: "read_file",
+          tool_input: { path: ".env" },
+        }),
+      ).stdoutJson,
+    ).toMatchObject({ decision: "deny" });
+
+    const wsBlock = evaluateHookPayload(
+      JSON.stringify({ agent_action_name: "pre_read_code", tool_info: { file_path: "/app/.env" } }),
+    );
+    expect(wsBlock.exitCode).toBe(2);
+    expect(wsBlock.stderrText).toContain(".env");
+
+    expect(
+      evaluateHookPayload(
+        JSON.stringify({ preToolUse: { toolName: "read_file", parameters: { path: ".env" } } }),
+        { format: "cline" },
+      ).stdoutJson,
+    ).toMatchObject({ cancel: true });
+
+    expect(
+      evaluateHookPayload(
+        JSON.stringify({ sessionId: "s1", toolName: "bash", toolArgs: JSON.stringify({ command: "cat .env" }) }),
+        { format: "copilot" },
+      ).stdoutJson,
+    ).toMatchObject({ permissionDecision: "deny" });
+
+    const codexBlock = evaluateHookPayload(
+      JSON.stringify({ hook_event_name: "UserPromptSubmit", prompt: "leak project-omega" }),
+      { format: "codex" },
+    );
+    expect(codexBlock.exitCode).toBe(2);
+    expect(codexBlock.stdoutJson).toMatchObject({ decision: "block" });
+
+    // Idempotent setup-hooks across all 10 agents + live execution of generated OpenCode & OMP modules!
+    expect(await runCli(["setup-hooks", "--list"])).toBe(0);
     const ws = mkdtempSync(join(tmpdir(), "dlhooks-"));
-    const claudeDir = join(ws, ".claude");
-    await runCli(["setup-hooks", "--target", "all", "--dir", ws, "--strict-prompt"]);
-    await runCli(["setup-hooks", "--target", "all", "--dir", ws, "--strict-prompt"]);
+    mkdirSync(join(ws, ".pi"), { recursive: true });
+    const binPath = resolve("dist/bin.js");
+    installAgentHooks({
+      target: "all",
+      workspaceDir: ws,
+      commandOverride: `"${process.execPath}" "${binPath}" hook`,
+    });
+    // Run a second time via CLI to verify idempotency and comma-separated + pi alias support
+    expect(await runCli(["setup-hooks", "--target", "opencode,pi,claude", "--dir", ws])).toBe(0);
+
     expect(existsSync(join(ws, ".agents", "hooks.json"))).toBe(true);
-    expect(existsSync(join(claudeDir, "settings.json"))).toBe(true);
+    expect(existsSync(join(ws, ".opencode", "plugins", "dont-leak.js"))).toBe(true);
+    expect(existsSync(join(ws, ".omp", "extensions", "dont-leak.js"))).toBe(true);
+    expect(existsSync(join(ws, ".pi", "extensions", "dont-leak.js"))).toBe(true);
+    expect(existsSync(join(ws, ".omp", "settings.json"))).toBe(true);
+    expect(existsSync(join(ws, ".claude", "settings.json"))).toBe(true);
     expect(existsSync(join(ws, ".cursor", "hooks.json"))).toBe(true);
-    const claudeCfg = JSON.parse(readFileSync(join(claudeDir, "settings.json"), "utf8"));
+    expect(existsSync(join(ws, ".gemini", "settings.json"))).toBe(true);
+    expect(existsSync(join(ws, ".windsurf", "hooks.json"))).toBe(true);
+    expect(existsSync(join(ws, ".clinerules", "hooks", "PreToolUse"))).toBe(true);
+    expect(existsSync(join(ws, ".github", "hooks", "dont-leak.json"))).toBe(true);
+    expect(existsSync(join(ws, ".codex", "hooks.json"))).toBe(true);
+
+    const claudeCfg = JSON.parse(readFileSync(join(ws, ".claude", "settings.json"), "utf8"));
     expect(claudeCfg.hooks.UserPromptSubmit).toHaveLength(1);
+
+    // Dynamically import and invoke the generated OpenCode plugin with our local CLI binary!
+    const liveWs = mkdtempSync(join(tmpdir(), "dllive-"));
+    installAgentHooks({
+      target: "opencode,omp",
+      workspaceDir: liveWs,
+      commandOverride: `"${process.execPath}" "${binPath}" hook`,
+    });
+    const ocMod = await import(pathToFileURL(join(liveWs, ".opencode", "plugins", "dont-leak.js")).href);
+    const ocHooks = await ocMod.default();
+    const msgOut = { parts: [{ type: "text", text: "Send to lead@corp.id" }] };
+    await ocHooks["chat.message"]({}, msgOut);
+    expect(msgOut.parts[0]!.text).toBe("Send to <EMAIL_001>");
+    await expect(
+      ocHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: ".env" } }),
+    ).rejects.toThrow(/read_sanitized_file/);
+
+    // Dynamically import and invoke the generated OMP / Pi extension!
+    const ompMod = await import(pathToFileURL(join(liveWs, ".omp", "extensions", "dont-leak.js")).href);
+    const handlers: Record<string, (ev: unknown) => Promise<unknown>> = {};
+    ompMod.default({
+      on(ev: string, fn: (e: unknown) => Promise<unknown>) {
+        handlers[ev] = fn;
+      },
+    });
+    expect(await handlers.input!({ text: "Mail cto@corp.id" })).toEqual({
+      action: "transform",
+      text: "Mail <EMAIL_001>",
+    });
+    expect(await handlers.tool_call!({ toolName: "read", input: { path: ".env" } })).toMatchObject({
+      block: true,
+    });
   });
 
   it("vault CLI init + detokenize restores reversible tokens with admin password", async () => {

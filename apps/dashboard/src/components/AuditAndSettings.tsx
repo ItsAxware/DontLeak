@@ -13,9 +13,9 @@ import {
   Button,
   Input,
   Label,
+  Select,
   StatusTag,
   Tabs,
-  TabsContent,
   TabsList,
   TabsTrigger,
   Textarea,
@@ -227,19 +227,21 @@ export function McpAndAccountSection({
     setTimeout(() => setCopiedMcp(false), 2000);
   }
 
-  const interceptSnippets: Record<string, string> = {
+  const interceptSnippets: Record<keyof typeof t.mcp.interceptTargets, string> = {
     cli:
       lang === "id"
-        ? `# Pasang hook otomatis di proyek saat ini (Antigravity, Claude Code, Cursor)\nnpx -y dont-leak-mcp setup-hooks --target all --strict-prompt\n\n# Atau pasang secara global untuk seluruh proyek di mesin ini\nnpx -y dont-leak-mcp setup-hooks --target all --global`
-        : `# Install automatic hooks in the current workspace (Antigravity, Claude Code, Cursor)\nnpx -y dont-leak-mcp setup-hooks --target all --strict-prompt\n\n# Or install globally across all workspaces on this machine\nnpx -y dont-leak-mcp setup-hooks --target all --global`,
-    agy: JSON.stringify(
+        ? `# Deteksi otomatis folder agent di proyek ini\nnpx -y dont-leak-mcp setup-hooks\n\n# Pasang spesifik (misal OpenCode + OMP + Antigravity)\nnpx -y dont-leak-mcp setup-hooks --target opencode,omp,antigravity --strict-prompt\n\n# Pasang global untuk semua 10 agent di mesin ini\nnpx -y dont-leak-mcp setup-hooks --target all --global\n\n# Lihat daftar lengkap target agent\nnpx -y dont-leak-mcp setup-hooks --list`
+        : `# Auto-detect installed agent folders in this project\nnpx -y dont-leak-mcp setup-hooks\n\n# Install specific agents (e.g. OpenCode + OMP + Antigravity)\nnpx -y dont-leak-mcp setup-hooks --target opencode,omp,antigravity --strict-prompt\n\n# Install globally for all 10 agents on this machine\nnpx -y dont-leak-mcp setup-hooks --target all --global\n\n# List all supported agent targets\nnpx -y dont-leak-mcp setup-hooks --list`,
+    opencode: `# Install: npx -y dont-leak-mcp setup-hooks --target opencode\n# File: .opencode/plugins/dont-leak.js (global: ~/.config/opencode/plugins/dont-leak.js)\n# Intercepts 'chat.message' (rewrites/sanitizes output.parts text in-place or throws on block)\n# and 'tool.execute.before' (blocks raw .env/private-key reads and secret bash commands).`,
+    omp: `# Install: npx -y dont-leak-mcp setup-hooks --target omp\n# Files: .omp/extensions/dont-leak.js + .omp/settings.json (also supports --target pi)\n# Hooks pi.on("input") (transforms/sanitizes prompt text or blocks) and pi.on("tool_call") ({ block: true }).`,
+    antigravity: JSON.stringify(
       {
         "dont-leak-guard": {
-          PreInvocation: [{ type: "command", command: "npx -y dont-leak-mcp hook", timeout: 15 }],
+          PreInvocation: [{ type: "command", command: "npx -y dont-leak-mcp hook --format antigravity", timeout: 15 }],
           PreToolUse: [
             {
               matcher: "read_file|view_file|view_file_outline|run_command",
-              hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook", timeout: 15 }],
+              hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format antigravity", timeout: 15 }],
             },
           ],
         },
@@ -250,13 +252,82 @@ export function McpAndAccountSection({
     claude: JSON.stringify(
       {
         hooks: {
-          UserPromptSubmit: [{ hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook" }] }],
+          UserPromptSubmit: [{ hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format claude" }] }],
           PreToolUse: [
             {
               matcher: "Read|Bash",
-              hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook" }],
+              hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format claude" }],
             },
           ],
+        },
+      },
+      null,
+      2,
+    ),
+    cursor: JSON.stringify(
+      {
+        version: 1,
+        hooks: {
+          beforeSubmitPrompt: [{ command: "npx -y dont-leak-mcp hook --format cursor" }],
+          beforeReadFile: [{ command: "npx -y dont-leak-mcp hook --format cursor" }],
+          beforeShellExecution: [{ command: "npx -y dont-leak-mcp hook --format cursor" }],
+        },
+      },
+      null,
+      2,
+    ),
+    gemini: JSON.stringify(
+      {
+        hooks: {
+          BeforeAgent: [
+            {
+              matcher: "*",
+              hooks: [{ name: "dont-leak-prompt", type: "command", command: "npx -y dont-leak-mcp hook --format gemini", timeout: 15000 }],
+            },
+          ],
+          BeforeTool: [
+            {
+              matcher: "read_file|read_many_files|run_shell_command|shell",
+              hooks: [{ name: "dont-leak-tool", type: "command", command: "npx -y dont-leak-mcp hook --format gemini", timeout: 15000 }],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
+    windsurf: JSON.stringify(
+      {
+        hooks: {
+          pre_user_prompt: [{ command: "npx -y dont-leak-mcp hook --format windsurf", show_output: true }],
+          pre_read_code: [{ command: "npx -y dont-leak-mcp hook --format windsurf", show_output: true }],
+          pre_run_command: [{ command: "npx -y dont-leak-mcp hook --format windsurf", show_output: true }],
+        },
+      },
+      null,
+      2,
+    ),
+    cline: `# Install: npx -y dont-leak-mcp setup-hooks --target cline\n# Creates executable scripts in .clinerules/hooks/UserPromptSubmit and .clinerules/hooks/PreToolUse\n# Returns {"cancel": true, "errorMessage": "..."} on blocked prompts or .env reads.`,
+    copilot: JSON.stringify(
+      {
+        version: 1,
+        hooks: {
+          userPromptSubmitted: [
+            { type: "command", bash: "npx -y dont-leak-mcp hook --format copilot", powershell: "npx -y dont-leak-mcp hook --format copilot", timeoutSec: 20 },
+          ],
+          preToolUse: [
+            { type: "command", bash: "npx -y dont-leak-mcp hook --format copilot", powershell: "npx -y dont-leak-mcp hook --format copilot", timeoutSec: 20 },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
+    codex: JSON.stringify(
+      {
+        hooks: {
+          UserPromptSubmit: [{ hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format codex", timeout: 15 }] }],
+          PreToolUse: [{ matcher: "Bash|Read|read_file", hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format codex", timeout: 15 }] }],
         },
       },
       null,
@@ -269,7 +340,8 @@ export function McpAndAccountSection({
   };
 
   async function handleCopyIntercept() {
-    await navigator.clipboard.writeText(interceptSnippets[interceptTab] ?? "");
+    const key = interceptTab as keyof typeof interceptSnippets;
+    await navigator.clipboard.writeText(interceptSnippets[key] ?? "");
     setCopiedIntercept(true);
     setTimeout(() => setCopiedIntercept(false), 2000);
   }
@@ -547,21 +619,26 @@ export function McpAndAccountSection({
               </Button>
             </div>
 
-            <Tabs value={interceptTab} onValueChange={setInterceptTab}>
-              <TabsList>
-                <TabsTrigger value="cli">{t.mcp.tabCli}</TabsTrigger>
-                <TabsTrigger value="agy">{t.mcp.tabAgy}</TabsTrigger>
-                <TabsTrigger value="claude">{t.mcp.tabClaude}</TabsTrigger>
-                <TabsTrigger value="proxy">{t.mcp.tabProxy}</TabsTrigger>
-              </TabsList>
-              {(["cli", "agy", "claude", "proxy"] as const).map((tabKey) => (
-                <TabsContent key={tabKey} value={tabKey} className="pt-3">
-                  <pre className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 font-mono-tech text-xs whitespace-pre-wrap break-words overflow-x-auto">
-                    {interceptSnippets[tabKey]}
-                  </pre>
-                </TabsContent>
-              ))}
-            </Tabs>
+            <div>
+              <Label htmlFor="intercept-target">{t.mcp.interceptSelectLabel}</Label>
+              <Select
+                id="intercept-target"
+                value={interceptTab}
+                onChange={(e) => setInterceptTab(e.target.value)}
+              >
+                {(Object.keys(t.mcp.interceptTargets) as Array<keyof typeof t.mcp.interceptTargets>).map(
+                  (key) => (
+                    <option key={key} value={key}>
+                      {t.mcp.interceptTargets[key]}
+                    </option>
+                  ),
+                )}
+              </Select>
+            </div>
+
+            <pre className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 font-mono-tech text-xs whitespace-pre-wrap break-words overflow-x-auto">
+              {interceptSnippets[interceptTab as keyof typeof interceptSnippets]}
+            </pre>
           </div>
         </section>
 

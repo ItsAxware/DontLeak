@@ -1,8 +1,24 @@
 import type { SanitizeResult } from "@dont-leak/core";
 import { audit, executeProtection } from "@dont-leak/storage";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+
+export const SUPPORTED_HOOK_AGENTS = [
+  "antigravity",
+  "opencode",
+  "omp",
+  "claude",
+  "cursor",
+  "gemini",
+  "windsurf",
+  "cline",
+  "copilot",
+  "codex",
+] as const;
+
+export type HookAgentId = (typeof SUPPORTED_HOOK_AGENTS)[number];
+export type HookTargetArg = HookAgentId | "all" | "auto" | string;
 
 const SAFE_ENV_EXAMPLES = new Set([
   ".env.example",
@@ -63,7 +79,11 @@ function formatBlockReason(r: SanitizeResult): string {
   return `Don't Leak blocked sensitive content [${labels || "policy rule"}]. Remove the secret/blocked phrase or adjust your policy.`;
 }
 
-function auditFileBlock(label: string) {
+function safeFileReason(targetName: string): string {
+  return `Don't Leak blocked direct read of "${targetName}". Use the MCP tool read_sanitized_file instead so secrets are redacted locally.`;
+}
+
+function auditFileBlock(label = "SENSITIVE_FILE") {
   audit("hook", {
     status: "blocked",
     summary: { [label]: 1 },
@@ -82,14 +102,114 @@ function auditFileBlock(label: string) {
   });
 }
 
+function extractFirstString(obj: Record<string, unknown>, keys: string[]): string {
+  for (const k of keys) {
+    const val = obj[k];
+    if (typeof val === "string" && val.trim()) return val;
+    if (Array.isArray(val)) {
+      const first = val.find((x) => typeof x === "string" && x.trim());
+      if (typeof first === "string") return first;
+    }
+  }
+  return "";
+}
+
+function checkToolGuard(
+  toolNameRaw: string,
+  args: Record<string, unknown>,
+): { blocked: boolean; reason?: string } {
+  const name = toolNameRaw.toLowerCase();
+  const isReadTool =
+    name === "read" ||
+    name === "view" ||
+    name === "read_file" ||
+    name === "view_file" ||
+    name === "view_file_outline" ||
+    name === "read_many_files" ||
+    name === "pre_read_code";
+  const isShellTool =
+    name === "bash" ||
+    name === "shell" ||
+    name === "sh" ||
+    name === "cmd" ||
+    name === "powershell" ||
+    name === "run_command" ||
+    name === "run_shell_command" ||
+    name === "execute_command" ||
+    name === "pre_run_command";
+
+  const candidatePaths: string[] = [];
+  for (const k of ["Path", "AbsolutePath", "file_path", "filePath", "path", "target_file"]) {
+    if (typeof args[k] === "string") candidatePaths.push(args[k] as string);
+  }
+  if (Array.isArray(args.paths)) {
+    for (const p of args.paths) if (typeof p === "string") candidatePaths.push(p);
+  }
+
+  if (isReadTool || candidatePaths.length > 0) {
+    for (const p of candidatePaths) {
+      if (isSensitiveSecretFilePath(p)) {
+        auditFileBlock("SENSITIVE_FILE");
+        return { blocked: true, reason: safeFileReason(basename(p.replace(/\\/g, "/"))) };
+      }
+    }
+  }
+
+  const cmd = extractFirstString(args, ["CommandLine", "command", "command_line", "cmd"]);
+  if (isShellTool || cmd) {
+    const fileHit = commandReadsSensitiveFile(cmd);
+    if (fileHit) {
+      auditFileBlock("SENSITIVE_FILE");
+      return { blocked: true, reason: safeFileReason(fileHit) };
+    }
+    if (cmd.trim()) {
+      const r = executeProtection(cmd, "hook", "sanitize");
+      if (
+        r.status === "blocked" ||
+        r.status === "error" ||
+        r.findings.some((f) => f.category === "secret")
+      ) {
+        return { blocked: true, reason: formatBlockReason(r) };
+      }
+    }
+  }
+
+  return { blocked: false };
+}
+
 export interface HookEvalOptions {
   strictPrompt?: boolean;
+  format?: HookAgentId;
+}
+
+export interface HookEvalResult {
+  stdoutJson?: Record<string, unknown>;
+  stderrText?: string;
+  exitCode: number;
+}
+
+function detectAgentFormat(payload: Record<string, unknown>, explicit?: HookAgentId): HookAgentId {
+  if (explicit) return explicit;
+  if (typeof payload.agent_action_name === "string") return "windsurf";
+  if (payload.event === "chat.message" || payload.event === "tool.execute.before") return "opencode";
+  if (payload.event === "tool_call" || payload.event === "input" || payload.event === "before_agent_start") {
+    return "omp";
+  }
+  if (typeof payload.hookEventName === "string") return "antigravity";
+  if (typeof payload.hook_event_name === "string") {
+    const ev = payload.hook_event_name;
+    if (ev === "BeforeAgent" || ev === "BeforeModel" || ev === "BeforeTool") return "gemini";
+    return "claude";
+  }
+  if ("toolArgs" in payload || ("toolName" in payload && "sessionId" in payload)) return "copilot";
+  if ("preToolUse" in payload || "userPrompt" in payload || "taskId" in payload) return "cline";
+  return "cursor";
 }
 
 export function evaluateHookPayload(
   rawStdin: string,
   opts: HookEvalOptions = {},
-): { stdoutJson: Record<string, unknown>; exitCode: number } {
+): HookEvalResult {
   const trimmed = rawStdin.trim();
   if (!trimmed) return { stdoutJson: {}, exitCode: 0 };
 
@@ -100,9 +220,65 @@ export function evaluateHookPayload(
     return { stdoutJson: {}, exitCode: 0 };
   }
 
-  // 1. Antigravity lifecycle hooks (camelCase hookEventName)
-  if (typeof payload.hookEventName === "string") {
-    const event = payload.hookEventName;
+  const fmt = detectAgentFormat(payload, opts.format);
+
+  // 1. OpenCode plugin bridge (.opencode/plugins/dont-leak.js) -> supports live prompt rewrite!
+  if (fmt === "opencode") {
+    if (payload.event === "chat.message") {
+      const text = typeof payload.text === "string" ? payload.text : "";
+      if (!text.trim()) return { stdoutJson: { action: "allow" }, exitCode: 0 };
+      const r = executeProtection(text, "hook", "sanitize");
+      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+        return { stdoutJson: { action: "block", reason: formatBlockReason(r) }, exitCode: 0 };
+      }
+      if (r.status === "sanitized" && r.output !== undefined) {
+        return { stdoutJson: { action: "sanitize", output: r.output, summary: r.summary }, exitCode: 0 };
+      }
+      return { stdoutJson: { action: "allow" }, exitCode: 0 };
+    }
+    if (payload.event === "tool.execute.before") {
+      const tool = String(payload.tool ?? "");
+      const args = (payload.args && typeof payload.args === "object" ? payload.args : {}) as Record<
+        string,
+        unknown
+      >;
+      const g = checkToolGuard(tool, args);
+      if (g.blocked) return { stdoutJson: { action: "block", reason: g.reason }, exitCode: 0 };
+      return { stdoutJson: { action: "allow" }, exitCode: 0 };
+    }
+    return { stdoutJson: { action: "allow" }, exitCode: 0 };
+  }
+
+  // 2. OMP (Oh My Pi / Pi coding agent) native extension bridge (.omp/extensions/dont-leak.js)
+  if (fmt === "omp") {
+    if (payload.event === "input" || payload.event === "before_agent_start") {
+      const text = extractFirstString(payload, ["text", "prompt"]);
+      if (!text.trim()) return { stdoutJson: { block: false }, exitCode: 0 };
+      const r = executeProtection(text, "hook", "sanitize");
+      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+        return { stdoutJson: { block: true, reason: formatBlockReason(r) }, exitCode: 0 };
+      }
+      if (r.status === "sanitized" && r.output !== undefined) {
+        return { stdoutJson: { block: false, sanitized: true, output: r.output }, exitCode: 0 };
+      }
+      return { stdoutJson: { block: false }, exitCode: 0 };
+    }
+    if (payload.event === "tool_call") {
+      const toolName = String(payload.toolName ?? payload.tool ?? "");
+      const input = (payload.input && typeof payload.input === "object" ? payload.input : {}) as Record<
+        string,
+        unknown
+      >;
+      const g = checkToolGuard(toolName, input);
+      if (g.blocked) return { stdoutJson: { block: true, reason: g.reason }, exitCode: 0 };
+      return { stdoutJson: { block: false }, exitCode: 0 };
+    }
+    return { stdoutJson: { block: false }, exitCode: 0 };
+  }
+
+  // 3. Antigravity lifecycle hooks (.agents/hooks.json)
+  if (fmt === "antigravity") {
+    const event = String(payload.hookEventName ?? "");
     if (event === "PreInvocation") {
       const prompt = typeof payload.lastUserInput === "string" ? payload.lastUserInput : "";
       if (!prompt.trim()) return { stdoutJson: {}, exitCode: 0 };
@@ -139,68 +315,162 @@ export function evaluateHookPayload(
 
     if (event === "PreToolUse") {
       const tc = (payload.toolCall ?? {}) as { name?: string; args?: Record<string, unknown> };
-      const name = String(tc.name ?? "").toLowerCase();
-      const args = tc.args ?? {};
-
-      if (name === "read_file" || name === "view_file" || name === "view_file_outline") {
-        const target = String(args.Path ?? args.AbsolutePath ?? args.file_path ?? args.path ?? "");
-        if (isSensitiveSecretFilePath(target)) {
-          auditFileBlock("SENSITIVE_FILE");
-          return {
-            stdoutJson: {
-              decision: "deny",
-              reason: `Don't Leak blocked direct read of "${basename(target)}". Use the MCP tool read_sanitized_file instead so secrets are redacted locally.`,
-            },
-            exitCode: 0,
-          };
-        }
-      }
-
-      if (name === "run_command" || name === "bash" || name === "shell") {
-        const cmd = String(args.CommandLine ?? args.command ?? "");
-        const fileHit = commandReadsSensitiveFile(cmd);
-        if (fileHit) {
-          auditFileBlock("SENSITIVE_FILE");
-          return {
-            stdoutJson: {
-              decision: "deny",
-              reason: `Don't Leak blocked shell read of "${fileHit}". Use the MCP tool read_sanitized_file instead.`,
-            },
-            exitCode: 0,
-          };
-        }
-        if (cmd.trim()) {
-          const r = executeProtection(cmd, "hook", "sanitize");
-          if (
-            r.status === "blocked" ||
-            r.status === "error" ||
-            r.findings.some((f) => f.category === "secret")
-          ) {
-            return {
-              stdoutJson: { decision: "deny", reason: formatBlockReason(r) },
-              exitCode: 0,
-            };
-          }
-        }
-      }
-
+      const g = checkToolGuard(String(tc.name ?? ""), tc.args ?? {});
+      if (g.blocked) return { stdoutJson: { decision: "deny", reason: g.reason }, exitCode: 0 };
       return { stdoutJson: { decision: "allow" }, exitCode: 0 };
     }
-
     return { stdoutJson: {}, exitCode: 0 };
   }
 
-  // 2. Claude Code lifecycle hooks (snake_case hook_event_name)
-  if (typeof payload.hook_event_name === "string") {
-    const event = payload.hook_event_name;
-    if (event === "UserPromptSubmit") {
+  // 4. Gemini CLI hooks (.gemini/settings.json -> BeforeAgent / BeforeTool)
+  if (fmt === "gemini") {
+    const ev = String(payload.hook_event_name ?? "");
+    if (ev === "BeforeTool" || payload.tool_name || payload.tool_input) {
+      const toolName = String(payload.tool_name ?? "");
+      const input = (payload.tool_input && typeof payload.tool_input === "object"
+        ? payload.tool_input
+        : {}) as Record<string, unknown>;
+      const g = checkToolGuard(toolName, input);
+      if (g.blocked) return { stdoutJson: { decision: "deny", reason: g.reason }, exitCode: 0 };
+      return { stdoutJson: { decision: "allow" }, exitCode: 0 };
+    }
+    const prompt = extractFirstString(payload, ["prompt", "user_prompt", "text"]);
+    if (prompt) {
+      const r = executeProtection(prompt, "hook", "sanitize");
+      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+        return { stdoutJson: { decision: "deny", reason: formatBlockReason(r) }, exitCode: 0 };
+      }
+      if (r.status === "sanitized") {
+        const labels = Object.keys(r.summary).join(", ");
+        return {
+          stdoutJson: {
+            decision: "allow",
+            systemMessage: `Don't Leak detected sensitive labels (${labels}); never repeat raw values.`,
+          },
+          exitCode: 0,
+        };
+      }
+    }
+    return { stdoutJson: { decision: "allow" }, exitCode: 0 };
+  }
+
+  // 5. Windsurf Cascade hooks (.windsurf/hooks.json -> exit code 2 + stderr blocks!)
+  if (fmt === "windsurf") {
+    const action = String(payload.agent_action_name ?? "");
+    const info = (payload.tool_info && typeof payload.tool_info === "object"
+      ? payload.tool_info
+      : payload) as Record<string, unknown>;
+
+    if (action === "pre_user_prompt" || (!action && typeof info.user_prompt === "string")) {
+      const prompt = extractFirstString(info, ["user_prompt", "prompt", "text"]);
+      if (prompt) {
+        const r = executeProtection(prompt, "hook", "sanitize");
+        if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+          return { stderrText: formatBlockReason(r), exitCode: 2 };
+        }
+      }
+      return { exitCode: 0 };
+    }
+
+    const g = checkToolGuard(action || String(info.tool_name ?? ""), info);
+    if (g.blocked) return { stderrText: g.reason, exitCode: 2 };
+    return { exitCode: 0 };
+  }
+
+  // 6. Cline hooks (.clinerules/hooks/UserPromptSubmit & PreToolUse -> { cancel, errorMessage })
+  if (fmt === "cline") {
+    const preTool = (payload.preToolUse && typeof payload.preToolUse === "object"
+      ? payload.preToolUse
+      : null) as Record<string, unknown> | null;
+    const toolName = String(preTool?.toolName ?? preTool?.tool ?? payload.toolName ?? payload.tool ?? "");
+    const params = ((preTool?.parameters ?? payload.parameters ?? payload.toolInput) ?? {}) as Record<
+      string,
+      unknown
+    >;
+
+    if (toolName) {
+      const g = checkToolGuard(toolName, params);
+      if (g.blocked) return { stdoutJson: { cancel: true, errorMessage: g.reason }, exitCode: 0 };
+      return { stdoutJson: { cancel: false }, exitCode: 0 };
+    }
+
+    const promptObj = (payload.userPromptSubmit && typeof payload.userPromptSubmit === "object"
+      ? payload.userPromptSubmit
+      : payload) as Record<string, unknown>;
+    const prompt = extractFirstString(promptObj, ["prompt", "userPrompt", "text"]);
+    if (prompt) {
+      const r = executeProtection(prompt, "hook", "sanitize");
+      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+        return { stdoutJson: { cancel: true, errorMessage: formatBlockReason(r) }, exitCode: 0 };
+      }
+      if (r.status === "sanitized") {
+        const labels = Object.keys(r.summary).join(", ");
+        return {
+          stdoutJson: {
+            cancel: false,
+            contextModification: `Don't Leak detected sensitive labels (${labels}); do not echo raw values.`,
+          },
+          exitCode: 0,
+        };
+      }
+    }
+    return { stdoutJson: { cancel: false }, exitCode: 0 };
+  }
+
+  // 7. GitHub Copilot CLI / Coding Agent hooks (.github/hooks/dont-leak.json)
+  if (fmt === "copilot") {
+    const toolName = String(payload.toolName ?? payload.tool_name ?? "");
+    if (toolName) {
+      let args: Record<string, unknown> = {};
+      if (typeof payload.toolArgs === "string") {
+        try {
+          args = JSON.parse(payload.toolArgs) as Record<string, unknown>;
+        } catch {
+          args = { command: payload.toolArgs };
+        }
+      } else if (payload.toolArgs && typeof payload.toolArgs === "object") {
+        args = payload.toolArgs as Record<string, unknown>;
+      }
+      const g = checkToolGuard(toolName, args);
+      if (g.blocked) {
+        return {
+          stdoutJson: { permissionDecision: "deny", permissionDecisionReason: g.reason },
+          exitCode: 0,
+        };
+      }
+      return { stdoutJson: { permissionDecision: "allow" }, exitCode: 0 };
+    }
+
+    const prompt = extractFirstString(payload, ["prompt", "userPrompt", "text"]);
+    if (prompt) {
+      const r = executeProtection(prompt, "hook", "sanitize");
+      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+        const reason = formatBlockReason(r);
+        return {
+          stdoutJson: { permissionDecision: "deny", permissionDecisionReason: reason },
+          stderrText: reason,
+          exitCode: 2,
+        };
+      }
+    }
+    return { stdoutJson: { permissionDecision: "allow" }, exitCode: 0 };
+  }
+
+  // 8. Claude Code (.claude/settings.json) & OpenAI Codex CLI (.codex/hooks.json)
+  if (fmt === "claude" || fmt === "codex") {
+    const event = String(payload.hook_event_name ?? "");
+    const blockExit = fmt === "codex" ? 2 : 0;
+
+    if (event === "UserPromptSubmit" || (!event && typeof payload.prompt === "string")) {
       const prompt = typeof payload.prompt === "string" ? payload.prompt : "";
       if (!prompt.trim()) return { stdoutJson: {}, exitCode: 0 };
       const r = executeProtection(prompt, "hook", "sanitize");
       if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+        const reason = formatBlockReason(r);
         return {
-          stdoutJson: { decision: "block", reason: formatBlockReason(r) },
-          exitCode: 0,
+          stdoutJson: { decision: "block", reason },
+          ...(fmt === "codex" ? { stderrText: reason } : {}),
+          exitCode: blockExit,
         };
       }
       if (r.status === "sanitized") {
@@ -218,92 +488,49 @@ export function evaluateHookPayload(
       return { stdoutJson: {}, exitCode: 0 };
     }
 
-    if (event === "PreToolUse") {
-      const toolName = String(payload.tool_name ?? "").toLowerCase();
-      const input = (payload.tool_input ?? {}) as Record<string, unknown>;
-      const filePath = String(input.file_path ?? input.path ?? "");
-
-      if ((toolName === "read" || toolName === "view") && isSensitiveSecretFilePath(filePath)) {
-        auditFileBlock("SENSITIVE_FILE");
+    if (event === "PreToolUse" || payload.tool_name) {
+      const toolName = String(payload.tool_name ?? "");
+      const input = (payload.tool_input && typeof payload.tool_input === "object"
+        ? payload.tool_input
+        : {}) as Record<string, unknown>;
+      const g = checkToolGuard(toolName, input);
+      if (g.blocked) {
         return {
           stdoutJson: {
             hookSpecificOutput: {
               hookEventName: "PreToolUse",
               permissionDecision: "deny",
-              permissionDecisionReason: `Don't Leak blocked direct read of "${basename(filePath)}". Call MCP tool read_sanitized_file instead.`,
+              permissionDecisionReason: g.reason,
             },
           },
-          exitCode: 0,
+          ...(fmt === "codex" ? { stderrText: g.reason } : {}),
+          exitCode: blockExit,
         };
-      }
-
-      if (toolName === "bash" || toolName === "shell") {
-        const cmd = String(input.command ?? "");
-        const fileHit = commandReadsSensitiveFile(cmd);
-        if (fileHit) {
-          auditFileBlock("SENSITIVE_FILE");
-          return {
-            stdoutJson: {
-              hookSpecificOutput: {
-                hookEventName: "PreToolUse",
-                permissionDecision: "deny",
-                permissionDecisionReason: `Don't Leak blocked shell read of "${fileHit}". Call MCP tool read_sanitized_file instead.`,
-              },
-            },
-            exitCode: 0,
-          };
-        }
-        if (cmd.trim()) {
-          const r = executeProtection(cmd, "hook", "sanitize");
-          if (
-            r.status === "blocked" ||
-            r.status === "error" ||
-            r.findings.some((f) => f.category === "secret")
-          ) {
-            return {
-              stdoutJson: {
-                hookSpecificOutput: {
-                  hookEventName: "PreToolUse",
-                  permissionDecision: "deny",
-                  permissionDecisionReason: formatBlockReason(r),
-                },
-              },
-              exitCode: 0,
-            };
-          }
-        }
       }
       return { stdoutJson: {}, exitCode: 0 };
     }
+    return { stdoutJson: {}, exitCode: 0 };
   }
 
-  // 3. Cursor hooks (beforeSubmitPrompt / beforeReadFile / beforeShellExecution)
+  // 9. Cursor hooks (.cursor/hooks.json: beforeSubmitPrompt / beforeReadFile / beforeShellExecution)
   if (typeof payload.file_path === "string") {
-    if (isSensitiveSecretFilePath(payload.file_path)) {
-      auditFileBlock("SENSITIVE_FILE");
-      const msg = `Don't Leak blocked direct read of "${basename(payload.file_path)}". Use MCP tool read_sanitized_file instead.`;
-      return { stdoutJson: { permission: "deny", user_message: msg, agent_message: msg }, exitCode: 0 };
+    const g = checkToolGuard("read", { file_path: payload.file_path });
+    if (g.blocked) {
+      return {
+        stdoutJson: { permission: "deny", user_message: g.reason, agent_message: g.reason },
+        exitCode: 0,
+      };
     }
     return { stdoutJson: { permission: "allow" }, exitCode: 0 };
   }
 
   if (typeof payload.command === "string") {
-    const fileHit = commandReadsSensitiveFile(payload.command);
-    if (fileHit) {
-      auditFileBlock("SENSITIVE_FILE");
-      const msg = `Don't Leak blocked shell read of "${fileHit}". Use MCP tool read_sanitized_file instead.`;
-      return { stdoutJson: { permission: "deny", user_message: msg, agent_message: msg }, exitCode: 0 };
-    }
-    if (payload.command.trim()) {
-      const r = executeProtection(payload.command, "hook", "sanitize");
-      if (
-        r.status === "blocked" ||
-        r.status === "error" ||
-        r.findings.some((f) => f.category === "secret")
-      ) {
-        const msg = formatBlockReason(r);
-        return { stdoutJson: { permission: "deny", user_message: msg, agent_message: msg }, exitCode: 0 };
-      }
+    const g = checkToolGuard("bash", { command: payload.command });
+    if (g.blocked) {
+      return {
+        stdoutJson: { permission: "deny", user_message: g.reason, agent_message: g.reason },
+        exitCode: 0,
+      };
     }
     return { stdoutJson: { permission: "allow" }, exitCode: 0 };
   }
@@ -318,8 +545,6 @@ export function evaluateHookPayload(
 
   return { stdoutJson: {}, exitCode: 0 };
 }
-
-export type HookTarget = "antigravity" | "claude" | "cursor" | "all";
 
 function readJsonOrEmpty(filePath: string): Record<string, unknown> {
   if (!existsSync(filePath)) return {};
@@ -338,26 +563,177 @@ function writeJsonPretty(filePath: string, data: unknown): void {
   writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
 }
 
-export function buildHookSnippets(command = "npx -y dont-leak-mcp hook") {
+function writeExecutableFile(filePath: string, content: string): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, content, { encoding: "utf8", mode: 0o755 });
+  try {
+    chmodSync(filePath, 0o755);
+  } catch {
+    /* ignore chmod on Windows NTFS */
+  }
+}
+
+function buildOpenCodePluginSource(baseCmd: string, strictFlag: string): string {
+  const argsList = strictFlag
+    ? `["-y", "dont-leak-mcp", "hook", "--format", "opencode", "--strict-prompt"]`
+    : `["-y", "dont-leak-mcp", "hook", "--format", "opencode"]`;
+  const customCmd =
+    baseCmd !== "npx -y dont-leak-mcp hook"
+      ? JSON.stringify(`${baseCmd} --format opencode${strictFlag}`)
+      : null;
+
+  return `// Auto-generated by Don't Leak (dont-leak-mcp setup-hooks --target opencode)
+import { spawnSync } from "node:child_process";
+
+function invokeDontLeak(payload) {
+  const res = ${
+    customCmd
+      ? `spawnSync(${customCmd}, { input: JSON.stringify(payload), encoding: "utf8", shell: true, timeout: 15000 })`
+      : `spawnSync("npx", ${argsList}, { input: JSON.stringify(payload), encoding: "utf8", shell: process.platform === "win32", timeout: 15000 })`
+  };
+  if (!res.stdout) return { action: "allow" };
+  try {
+    return JSON.parse(res.stdout.trim());
+  } catch {
+    return { action: "allow" };
+  }
+}
+
+export const DontLeakPlugin = async () => ({
+  "chat.message": async (_input, output) => {
+    const parts = Array.isArray(output?.parts) ? output.parts : [];
+    for (const part of parts) {
+      if (part && part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+        const verdict = invokeDontLeak({ event: "chat.message", text: part.text });
+        if (verdict.action === "block") {
+          throw new Error(verdict.reason || "Blocked by Don't Leak policy.");
+        }
+        if (verdict.action === "sanitize" && typeof verdict.output === "string") {
+          part.text = verdict.output;
+        }
+      }
+    }
+  },
+  "tool.execute.before": async (input, output) => {
+    const verdict = invokeDontLeak({
+      event: "tool.execute.before",
+      tool: input?.tool ?? "",
+      args: output?.args ?? {},
+    });
+    if (verdict.action === "block") {
+      throw new Error(verdict.reason || "Blocked by Don't Leak policy.");
+    }
+  },
+});
+
+export default DontLeakPlugin;
+`;
+}
+
+function buildOmpExtensionSource(baseCmd: string, strictFlag: string): string {
+  const argsList = strictFlag
+    ? `["-y", "dont-leak-mcp", "hook", "--format", "omp", "--strict-prompt"]`
+    : `["-y", "dont-leak-mcp", "hook", "--format", "omp"]`;
+  const customCmd =
+    baseCmd !== "npx -y dont-leak-mcp hook"
+      ? JSON.stringify(`${baseCmd} --format omp${strictFlag}`)
+      : null;
+
+  return `// Auto-generated by Don't Leak (dont-leak-mcp setup-hooks --target omp)
+// Compatible with OMP (Oh My Pi) and Pi coding agent ExtensionAPI.
+import { spawnSync } from "node:child_process";
+
+function invokeDontLeak(payload) {
+  const res = ${
+    customCmd
+      ? `spawnSync(${customCmd}, { input: JSON.stringify(payload), encoding: "utf8", shell: true, timeout: 15000 })`
+      : `spawnSync("npx", ${argsList}, { input: JSON.stringify(payload), encoding: "utf8", shell: process.platform === "win32", timeout: 15000 })`
+  };
+  if (!res.stdout) return { block: false };
+  try {
+    return JSON.parse(res.stdout.trim());
+  } catch {
+    return { block: false };
+  }
+}
+
+export default function dontLeakExtension(pi) {
+  if (!pi || typeof pi.on !== "function") return;
+
+  pi.on("input", async (event) => {
+    const text = typeof event?.text === "string" ? event.text : "";
+    if (!text.trim()) return;
+    const verdict = invokeDontLeak({ event: "input", text });
+    if (verdict.block) {
+      return { action: "handled", block: true, reason: verdict.reason };
+    }
+    if (verdict.sanitized && typeof verdict.output === "string" && verdict.output !== text) {
+      return { action: "transform", text: verdict.output };
+    }
+  });
+
+  pi.on("tool_call", async (event) => {
+    const verdict = invokeDontLeak({
+      event: "tool_call",
+      toolName: event?.toolName ?? "",
+      input: event?.input ?? {},
+    });
+    if (verdict.block) {
+      return { block: true, reason: verdict.reason || "Blocked by Don't Leak policy." };
+    }
+  });
+}
+`;
+}
+
+function buildClineScriptSource(baseCmd: string, strictFlag: string): string {
+  const fullCmd = `${baseCmd} --format cline${strictFlag}`;
+  return `#!/usr/bin/env node
+// Auto-generated by Don't Leak (dont-leak-mcp setup-hooks --target cline)
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+const input = readFileSync(0, "utf8");
+const r = spawnSync(${JSON.stringify(fullCmd)}, { input, encoding: "utf8", shell: true, timeout: 15000 });
+process.stdout.write(r.stdout && r.stdout.trim() ? r.stdout : '{"cancel":false}\\n');
+`;
+}
+
+export function buildHookSnippets(baseCmd = "npx -y dont-leak-mcp hook", strictPrompt = false) {
+  const strictFlag = strictPrompt ? " --strict-prompt" : "";
+  const cmdFor = (fmt: HookAgentId) => `${baseCmd} --format ${fmt}${strictFlag}`;
+
   return {
     antigravity: {
       "dont-leak-guard": {
-        PreInvocation: [{ type: "command", command, timeout: 15 }],
+        PreInvocation: [{ type: "command", command: cmdFor("antigravity"), timeout: 15 }],
         PreToolUse: [
           {
             matcher: "read_file|view_file|view_file_outline|run_command",
-            hooks: [{ type: "command", command, timeout: 15 }],
+            hooks: [{ type: "command", command: cmdFor("antigravity"), timeout: 15 }],
+          },
+        ],
+      },
+    },
+    opencode: buildOpenCodePluginSource(baseCmd, strictFlag),
+    ompExtension: buildOmpExtensionSource(baseCmd, strictFlag),
+    ompSettings: {
+      hooks: {
+        UserPromptSubmit: [{ hooks: [{ type: "command", command: cmdFor("claude") }] }],
+        PreToolUse: [
+          {
+            matcher: "read|bash|Read|Bash",
+            hooks: [{ type: "command", command: cmdFor("claude") }],
           },
         ],
       },
     },
     claude: {
       hooks: {
-        UserPromptSubmit: [{ hooks: [{ type: "command", command }] }],
+        UserPromptSubmit: [{ hooks: [{ type: "command", command: cmdFor("claude") }] }],
         PreToolUse: [
           {
             matcher: "Read|Bash",
-            hooks: [{ type: "command", command }],
+            hooks: [{ type: "command", command: cmdFor("claude") }],
           },
         ],
       },
@@ -365,84 +741,261 @@ export function buildHookSnippets(command = "npx -y dont-leak-mcp hook") {
     cursor: {
       version: 1,
       hooks: {
-        beforeSubmitPrompt: [{ command }],
-        beforeReadFile: [{ command }],
-        beforeShellExecution: [{ command }],
+        beforeSubmitPrompt: [{ command: cmdFor("cursor") }],
+        beforeReadFile: [{ command: cmdFor("cursor") }],
+        beforeShellExecution: [{ command: cmdFor("cursor") }],
+      },
+    },
+    gemini: {
+      hooks: {
+        BeforeAgent: [
+          {
+            matcher: "*",
+            hooks: [
+              {
+                name: "dont-leak-prompt",
+                type: "command",
+                command: cmdFor("gemini"),
+                timeout: 15000,
+              },
+            ],
+          },
+        ],
+        BeforeTool: [
+          {
+            matcher: "read_file|read_many_files|run_shell_command|shell",
+            hooks: [
+              {
+                name: "dont-leak-tool",
+                type: "command",
+                command: cmdFor("gemini"),
+                timeout: 15000,
+              },
+            ],
+          },
+        ],
+      },
+    },
+    windsurf: {
+      hooks: {
+        pre_user_prompt: [{ command: cmdFor("windsurf"), show_output: true }],
+        pre_read_code: [{ command: cmdFor("windsurf"), show_output: true }],
+        pre_run_command: [{ command: cmdFor("windsurf"), show_output: true }],
+      },
+    },
+    cline: buildClineScriptSource(baseCmd, strictFlag),
+    copilot: {
+      version: 1,
+      hooks: {
+        userPromptSubmitted: [
+          {
+            type: "command",
+            bash: cmdFor("copilot"),
+            powershell: cmdFor("copilot"),
+            timeoutSec: 20,
+          },
+        ],
+        preToolUse: [
+          {
+            type: "command",
+            bash: cmdFor("copilot"),
+            powershell: cmdFor("copilot"),
+            timeoutSec: 20,
+          },
+        ],
+      },
+    },
+    codex: {
+      hooks: {
+        UserPromptSubmit: [
+          { hooks: [{ type: "command", command: cmdFor("codex"), timeout: 15 }] },
+        ],
+        PreToolUse: [
+          {
+            matcher: "Bash|Read|read_file",
+            hooks: [{ type: "command", command: cmdFor("codex"), timeout: 15 }],
+          },
+        ],
       },
     },
   };
 }
 
+export function resolveHookTargets(
+  rawTarget: HookTargetArg | undefined,
+  baseDir: string,
+  isGlobal: boolean,
+): HookAgentId[] {
+  const val = (rawTarget ?? "auto").trim().toLowerCase();
+  if (val === "all") return [...SUPPORTED_HOOK_AGENTS];
+
+  if (val === "auto") {
+    const home = homedir();
+    const detected: HookAgentId[] = [];
+    const checks: Array<[HookAgentId, string[]]> = [
+      ["antigravity", [join(baseDir, ".agents"), join(home, ".gemini", "antigravity"), join(home, ".gemini", "config")]],
+      ["opencode", [join(baseDir, ".opencode"), join(baseDir, "opencode.json"), join(home, ".config", "opencode")]],
+      ["omp", [join(baseDir, ".omp"), join(baseDir, ".pi"), join(home, ".omp"), join(home, ".pi")]],
+      ["claude", [join(baseDir, ".claude"), join(home, ".claude")]],
+      ["cursor", [join(baseDir, ".cursor"), join(home, ".cursor")]],
+      ["gemini", [join(baseDir, ".gemini"), join(home, ".gemini", "settings.json")]],
+      ["windsurf", [join(baseDir, ".windsurf"), join(home, ".codeium", "windsurf")]],
+      ["cline", [join(baseDir, ".clinerules"), join(home, "Documents", "Cline")]],
+      ["copilot", [join(baseDir, ".github"), join(home, ".copilot")]],
+      ["codex", [join(baseDir, ".codex"), join(home, ".codex")]],
+    ];
+    for (const [id, paths] of checks) {
+      if (paths.some((p) => existsSync(p))) detected.push(id);
+    }
+    if (detected.length > 0) return detected;
+    return isGlobal ? ["antigravity", "opencode", "omp", "claude", "cursor"] : ["antigravity", "opencode", "omp", "claude", "cursor"];
+  }
+
+  const parts = val
+    .split(",")
+    .map((s) => (s.trim() === "pi" ? "omp" : s.trim()))
+    .filter(Boolean);
+  const validSet = new Set<string>(SUPPORTED_HOOK_AGENTS);
+  const invalid = parts.filter((p) => !validSet.has(p));
+  if (invalid.length > 0 || parts.length === 0) {
+    throw new Error(
+      `Unsupported --target "${rawTarget}". Valid targets: ${SUPPORTED_HOOK_AGENTS.join(", ")}, auto, all`,
+    );
+  }
+  return [...new Set(parts)] as HookAgentId[];
+}
+
+function mergeHookArrays(
+  current: Record<string, unknown>,
+  incomingHooks: Record<string, unknown[]>,
+): void {
+  const hooksObj =
+    current.hooks && typeof current.hooks === "object" && !Array.isArray(current.hooks)
+      ? (current.hooks as Record<string, unknown[]>)
+      : {};
+  const notOurs = (entry: unknown) => !/dont-?leak/i.test(JSON.stringify(entry));
+  for (const [ev, items] of Object.entries(incomingHooks)) {
+    hooksObj[ev] = [
+      ...(Array.isArray(hooksObj[ev]) ? hooksObj[ev]!.filter(notOurs) : []),
+      ...items,
+    ];
+  }
+  current.hooks = hooksObj;
+}
+
 export function installAgentHooks(opts: {
-  target?: HookTarget;
+  target?: HookTargetArg;
   workspaceDir?: string;
   global?: boolean;
   strictPrompt?: boolean;
   commandOverride?: string;
-}): { written: string[]; command: string } {
-  const target = opts.target ?? "all";
+}): { targets: HookAgentId[]; written: string[]; baseCommand: string } {
   const baseDir = resolve(opts.workspaceDir ?? process.cwd());
   const home = homedir();
-  const command =
-    opts.commandOverride ??
-    `npx -y dont-leak-mcp hook${opts.strictPrompt ? " --strict-prompt" : ""}`;
-  const snippets = buildHookSnippets(command);
+  const isGlobal = Boolean(opts.global);
+  const targets = resolveHookTargets(opts.target, baseDir, isGlobal);
+  const baseCommand = opts.commandOverride ?? "npx -y dont-leak-mcp hook";
+  const snippets = buildHookSnippets(baseCommand, Boolean(opts.strictPrompt));
   const written: string[] = [];
 
-  if (target === "antigravity" || target === "all") {
-    const file = opts.global
-      ? join(home, ".gemini", "config", "hooks.json")
-      : join(baseDir, ".agents", "hooks.json");
-    const current = readJsonOrEmpty(file);
-    current["dont-leak-guard"] = snippets.antigravity["dont-leak-guard"];
-    writeJsonPretty(file, current);
-    written.push(file);
-  }
+  for (const t of targets) {
+    if (t === "antigravity") {
+      const file = isGlobal
+        ? join(home, ".gemini", "config", "hooks.json")
+        : join(baseDir, ".agents", "hooks.json");
+      const current = readJsonOrEmpty(file);
+      current["dont-leak-guard"] = snippets.antigravity["dont-leak-guard"];
+      writeJsonPretty(file, current);
+      written.push(file);
+    } else if (t === "opencode") {
+      const file = isGlobal
+        ? join(home, ".config", "opencode", "plugins", "dont-leak.js")
+        : join(baseDir, ".opencode", "plugins", "dont-leak.js");
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, snippets.opencode, "utf8");
+      written.push(file);
+    } else if (t === "omp") {
+      // Write native OMP/Pi extension (.omp/extensions/dont-leak.js + .pi/extensions if .pi exists) and omp-hooks settings.json
+      const extFile = isGlobal
+        ? join(home, ".omp", "agent", "extensions", "dont-leak.js")
+        : join(baseDir, ".omp", "extensions", "dont-leak.js");
+      mkdirSync(dirname(extFile), { recursive: true });
+      writeFileSync(extFile, snippets.ompExtension, "utf8");
+      written.push(extFile);
 
-  if (target === "claude" || target === "all") {
-    const file = opts.global
-      ? join(home, ".claude", "settings.json")
-      : join(baseDir, ".claude", "settings.json");
-    const current = readJsonOrEmpty(file);
-    const hooksObj =
-      current.hooks && typeof current.hooks === "object" && !Array.isArray(current.hooks)
-        ? (current.hooks as Record<string, unknown[]>)
-        : {};
-    const notOurs = (entry: unknown) => !JSON.stringify(entry).includes("dont-leak");
-    hooksObj.UserPromptSubmit = [
-      ...(Array.isArray(hooksObj.UserPromptSubmit) ? hooksObj.UserPromptSubmit.filter(notOurs) : []),
-      ...snippets.claude.hooks.UserPromptSubmit,
-    ];
-    hooksObj.PreToolUse = [
-      ...(Array.isArray(hooksObj.PreToolUse) ? hooksObj.PreToolUse.filter(notOurs) : []),
-      ...snippets.claude.hooks.PreToolUse,
-    ];
-    current.hooks = hooksObj;
-    writeJsonPretty(file, current);
-    written.push(file);
-  }
+      const piRoot = isGlobal ? join(home, ".pi", "agent") : join(baseDir, ".pi");
+      if (existsSync(piRoot) || existsSync(join(isGlobal ? home : baseDir, ".pi"))) {
+        const piExt = join(piRoot, "extensions", "dont-leak.js");
+        mkdirSync(dirname(piExt), { recursive: true });
+        writeFileSync(piExt, snippets.ompExtension, "utf8");
+        written.push(piExt);
+      }
 
-  if (target === "cursor" || target === "all") {
-    const file = opts.global
-      ? join(home, ".cursor", "hooks.json")
-      : join(baseDir, ".cursor", "hooks.json");
-    const current = readJsonOrEmpty(file);
-    current.version = current.version ?? 1;
-    const hooksObj =
-      current.hooks && typeof current.hooks === "object" && !Array.isArray(current.hooks)
-        ? (current.hooks as Record<string, unknown[]>)
-        : {};
-    const notOurs = (entry: unknown) => !JSON.stringify(entry).includes("dont-leak");
-    for (const ev of ["beforeSubmitPrompt", "beforeReadFile", "beforeShellExecution"] as const) {
-      hooksObj[ev] = [
-        ...(Array.isArray(hooksObj[ev]) ? hooksObj[ev]!.filter(notOurs) : []),
-        ...snippets.cursor.hooks[ev],
-      ];
+      const settingsFile = isGlobal
+        ? join(home, ".omp", "agent", "settings.json")
+        : join(baseDir, ".omp", "settings.json");
+      const current = readJsonOrEmpty(settingsFile);
+      mergeHookArrays(current, snippets.ompSettings.hooks);
+      writeJsonPretty(settingsFile, current);
+      written.push(settingsFile);
+    } else if (t === "claude") {
+      const file = isGlobal
+        ? join(home, ".claude", "settings.json")
+        : join(baseDir, ".claude", "settings.json");
+      const current = readJsonOrEmpty(file);
+      mergeHookArrays(current, snippets.claude.hooks);
+      writeJsonPretty(file, current);
+      written.push(file);
+    } else if (t === "cursor") {
+      const file = isGlobal
+        ? join(home, ".cursor", "hooks.json")
+        : join(baseDir, ".cursor", "hooks.json");
+      const current = readJsonOrEmpty(file);
+      current.version = current.version ?? 1;
+      mergeHookArrays(current, snippets.cursor.hooks);
+      writeJsonPretty(file, current);
+      written.push(file);
+    } else if (t === "gemini") {
+      const file = isGlobal
+        ? join(home, ".gemini", "settings.json")
+        : join(baseDir, ".gemini", "settings.json");
+      const current = readJsonOrEmpty(file);
+      mergeHookArrays(current, snippets.gemini.hooks);
+      writeJsonPretty(file, current);
+      written.push(file);
+    } else if (t === "windsurf") {
+      const file = isGlobal
+        ? join(home, ".codeium", "windsurf", "hooks.json")
+        : join(baseDir, ".windsurf", "hooks.json");
+      const current = readJsonOrEmpty(file);
+      mergeHookArrays(current, snippets.windsurf.hooks);
+      writeJsonPretty(file, current);
+      written.push(file);
+    } else if (t === "cline") {
+      const dir = isGlobal
+        ? join(home, "Documents", "Cline", "Hooks")
+        : join(baseDir, ".clinerules", "hooks");
+      for (const hookName of ["UserPromptSubmit", "PreToolUse"]) {
+        const f = join(dir, hookName);
+        writeExecutableFile(f, snippets.cline);
+        written.push(f);
+      }
+    } else if (t === "copilot") {
+      const file = isGlobal
+        ? join(home, ".copilot", "hooks", "dont-leak.json")
+        : join(baseDir, ".github", "hooks", "dont-leak.json");
+      writeJsonPretty(file, snippets.copilot);
+      written.push(file);
+    } else if (t === "codex") {
+      const file = isGlobal
+        ? join(home, ".codex", "hooks.json")
+        : join(baseDir, ".codex", "hooks.json");
+      const current = readJsonOrEmpty(file);
+      mergeHookArrays(current, snippets.codex.hooks);
+      writeJsonPretty(file, current);
+      written.push(file);
     }
-    current.hooks = hooksObj;
-    writeJsonPretty(file, current);
-    written.push(file);
   }
 
-  return { written, command };
+  return { targets, written, baseCommand };
 }

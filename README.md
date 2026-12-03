@@ -38,12 +38,24 @@ Pass `"--allow-admin"` in `args` only if you explicitly want the AI client to ad
 
 Because standard MCP servers are passive tools, Don't Leak also provides three local interception layers so every new session filters automatically before raw secrets reach the model:
 
-1. **Agent Lifecycle Hooks (Antigravity, Claude Code, Cursor)**:
+1. **Agent Lifecycle Hooks & Plugins (10 AI Agents Supported)**:
    ```bash
-   # Install pre-prompt and pre-tool hooks in the current workspace (or add --global)
-   npx -y dont-leak-mcp setup-hooks --target all --strict-prompt
+   # Auto-detect installed agents in the current workspace, or target specific / all agents:
+   npx -y dont-leak-mcp setup-hooks --target opencode,omp,antigravity,claude,cursor --strict-prompt
+   npx -y dont-leak-mcp setup-hooks --target all --global
+   npx -y dont-leak-mcp setup-hooks --list
    ```
-   Blocks restricted prompts and raw `.env` / private-key reads locally before the model is invoked, directing the agent to call `read_sanitized_file` instead.
+   Supported targets:
+   - **`opencode`**: `.opencode/plugins/dont-leak.js` (rewrites/sanitizes `chat.message` `output.parts` in-place before sending to the LLM, and blocks `.env`/secret calls in `tool.execute.before`)
+   - **`omp`** *(alias `pi`)*: `.omp/extensions/dont-leak.js` + `.omp/settings.json` (transforms/sanitizes `input` prompts and blocks sensitive `tool_call` runs in Oh My Pi / Pi coding agent)
+   - **`antigravity`**: `.agents/hooks.json` (`PreInvocation` + `PreToolUse`)
+   - **`claude`**: `.claude/settings.json` (`UserPromptSubmit` + `PreToolUse`)
+   - **`cursor`**: `.cursor/hooks.json` (`beforeSubmitPrompt` + `beforeReadFile` + `beforeShellExecution`)
+   - **`gemini`**: `.gemini/settings.json` (`BeforeAgent` + `BeforeTool`)
+   - **`windsurf`**: `.windsurf/hooks.json` (`pre_user_prompt` + `pre_read_code` + `pre_run_command`, exit-code `2` block)
+   - **`cline`**: `.clinerules/hooks/UserPromptSubmit` & `PreToolUse`
+   - **`copilot`**: `.github/hooks/dont-leak.json` (`userPromptSubmitted` + `preToolUse`)
+   - **`codex`**: `.codex/hooks.json` (`UserPromptSubmit` + `PreToolUse`, exit-code `2` block)
 2. **Safe Local File Reader (`read_sanitized_file`)**:
    MCP tool that reads `.env`, logs, and configs in-process and returns only sanitized text to the AI client.
 3. **Local LLM HTTP Proxy (`dont-leak-mcp proxy`)**:

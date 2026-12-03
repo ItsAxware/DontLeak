@@ -33,19 +33,23 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  SUPPORTED_HOOK_AGENTS,
   buildHookSnippets,
   evaluateHookPayload,
   installAgentHooks,
-  type HookTarget,
+  resolveHookTargets,
+  type HookAgentId,
 } from "./hooks.js";
 import { createProxyServer, handleProxyRequest, sanitizeLlmJsonBody } from "./proxy.js";
 
 export {
+  SUPPORTED_HOOK_AGENTS,
   buildHookSnippets,
   createProxyServer,
   evaluateHookPayload,
   handleProxyRequest,
   installAgentHooks,
+  resolveHookTargets,
   sanitizeLlmJsonBody,
 };
 
@@ -278,6 +282,27 @@ async function runSetup(args: string[]): Promise<number> {
     clack.log.success("Dashboard admin password saved (scrypt).");
   }
 
+  const hookAgents = await clack.multiselect<HookAgentId>({
+    message: "Install automatic interception hooks for AI Agents in this folder? (Enter to skip)",
+    options: [
+      { value: "antigravity", label: "Antigravity (.agents/hooks.json)" },
+      { value: "opencode", label: "OpenCode (.opencode/plugins/dont-leak.js)" },
+      { value: "omp", label: "OMP / Oh My Pi (.omp/extensions & settings.json)" },
+      { value: "claude", label: "Claude Code (.claude/settings.json)" },
+      { value: "cursor", label: "Cursor (.cursor/hooks.json)" },
+      { value: "gemini", label: "Gemini CLI (.gemini/settings.json)" },
+      { value: "windsurf", label: "Windsurf Cascade (.windsurf/hooks.json)" },
+      { value: "cline", label: "Cline (.clinerules/hooks/)" },
+      { value: "copilot", label: "GitHub Copilot (.github/hooks/dont-leak.json)" },
+      { value: "codex", label: "OpenAI Codex CLI (.codex/hooks.json)" },
+    ],
+    required: false,
+  });
+  if (!clack.isCancel(hookAgents) && hookAgents.length > 0) {
+    const installed = installAgentHooks({ target: hookAgents.join(",") });
+    clack.log.success(`Installed hooks for: ${installed.targets.join(", ")}`);
+  }
+
   const diag = runDiagnostics(false);
   for (const item of diag.checks) {
     clack.log.step(`[${item.ok ? "OK" : "FAIL"}] ${item.name}: ${item.detail}`);
@@ -312,10 +337,10 @@ Usage:
   dont-leak-mcp --allow-admin       Start MCP Server with rule/word/allowlist admin tools enabled
   dont-leak-mcp setup [--yes]       Run interactive setup wizard (or safe defaults with --yes)
   dont-leak-mcp dashboard           Start local Web Dashboard & HTTP API
-  dont-leak-mcp hook [--strict-prompt]
-                                    Evaluate Agent lifecycle hook JSON from stdin (Antigravity, Claude Code, Cursor)
-  dont-leak-mcp setup-hooks [--target antigravity|claude|cursor|all] [--global] [--strict-prompt]
-                                    Install automatic pre-prompt & pre-tool interception hooks
+  dont-leak-mcp hook [--format <agent>] [--strict-prompt]
+                                    Evaluate Agent lifecycle hook JSON from stdin
+  dont-leak-mcp setup-hooks [--target <agents|auto|all>] [--global] [--strict-prompt] [--list]
+                                    Install automatic hooks (antigravity, opencode, omp, claude, cursor, gemini, windsurf, cline, copilot, codex)
   dont-leak-mcp proxy [--port 8787] [--host 127.0.0.1] [--upstream <url>]
                                     Start local LLM HTTP sanitizing reverse proxy (/openai, /anthropic, /gemini)
   dont-leak-mcp vault [status|init|purge]
@@ -440,28 +465,52 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (cmd === "hook") {
     const strictPrompt = cleanArgs.includes("--strict-prompt");
+    const fIdx = cleanArgs.indexOf("--format");
+    const rawFmt = fIdx >= 0 ? cleanArgs[fIdx + 1] : undefined;
+    const format =
+      rawFmt && (SUPPORTED_HOOK_AGENTS as readonly string[]).includes(rawFmt)
+        ? (rawFmt as HookAgentId)
+        : rawFmt === "pi"
+          ? "omp"
+          : undefined;
     const raw = readFileSync(0, "utf8");
-    const { stdoutJson, exitCode } = evaluateHookPayload(raw, { strictPrompt });
-    process.stdout.write(JSON.stringify(stdoutJson) + "\n");
+    const { stdoutJson, stderrText, exitCode } = evaluateHookPayload(raw, { strictPrompt, format });
+    if (stderrText) process.stderr.write(stderrText + "\n");
+    if (stdoutJson !== undefined) process.stdout.write(JSON.stringify(stdoutJson) + "\n");
     return exitCode;
   }
 
   if (cmd === "setup-hooks") {
-    const tIdx = cleanArgs.indexOf("--target");
-    const rawTarget = (tIdx >= 0 ? cleanArgs[tIdx + 1] : "all") as HookTarget;
-    if (!["antigravity", "claude", "cursor", "all"].includes(rawTarget)) {
-      console.error("Invalid --target. Choose: antigravity | claude | cursor | all");
-      return 1;
+    if (cleanArgs.includes("--list")) {
+      console.log("Supported AI Agents for automatic hooks:");
+      console.log("  antigravity  .agents/hooks.json                 (global: ~/.gemini/config/hooks.json)");
+      console.log("  opencode     .opencode/plugins/dont-leak.js     (global: ~/.config/opencode/plugins/dont-leak.js)");
+      console.log("  omp (or pi)  .omp/extensions/dont-leak.js       (global: ~/.omp/agent/extensions/dont-leak.js)");
+      console.log("  claude       .claude/settings.json              (global: ~/.claude/settings.json)");
+      console.log("  cursor       .cursor/hooks.json                 (global: ~/.cursor/hooks.json)");
+      console.log("  gemini       .gemini/settings.json              (global: ~/.gemini/settings.json)");
+      console.log("  windsurf     .windsurf/hooks.json               (global: ~/.codeium/windsurf/hooks.json)");
+      console.log("  cline        .clinerules/hooks/*                (global: ~/Documents/Cline/Hooks/*)");
+      console.log("  copilot      .github/hooks/dont-leak.json       (global: ~/.copilot/hooks/dont-leak.json)");
+      console.log("  codex        .codex/hooks.json                  (global: ~/.codex/hooks.json)");
+      return 0;
     }
+    const tIdx = cleanArgs.indexOf("--target");
+    const rawTarget = tIdx >= 0 ? cleanArgs[tIdx + 1] : "auto";
     const dIdx = cleanArgs.indexOf("--dir");
     const workspaceDir = dIdx >= 0 ? cleanArgs[dIdx + 1] : process.cwd();
     const isGlobal = cleanArgs.includes("--global");
     const strictPrompt = cleanArgs.includes("--strict-prompt");
-    const res = installAgentHooks({ target: rawTarget, workspaceDir, global: isGlobal, strictPrompt });
-    for (const f of res.written) {
-      console.log(`ok: configured Don't Leak hook in ${f}`);
+    try {
+      const res = installAgentHooks({ target: rawTarget, workspaceDir, global: isGlobal, strictPrompt });
+      for (const f of res.written) {
+        console.log(`ok: configured Don't Leak hook in ${f}`);
+      }
+      return 0;
+    } catch (e) {
+      console.error(`FAIL: ${(e as Error).message}`);
+      return 1;
     }
-    return 0;
   }
 
   if (cmd === "proxy") {
