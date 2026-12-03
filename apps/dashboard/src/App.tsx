@@ -20,7 +20,7 @@ import { LoginView } from "./components/LoginView.js";
 import { OverviewSection, PlaygroundSection } from "./components/OverviewAndPlayground.js";
 import { BlockedWordsSection, CustomRegexSection, PolicySection } from "./components/RulesAndWords.js";
 import { Button } from "./components/ui/primitives.js";
-import { ApiError, apiFetch, setCsrfToken, type Category, type StatusData } from "./lib/api.js";
+import { APP_VERSION, ApiError, apiFetch, setCsrfToken, type Category, type StatusData } from "./lib/api.js";
 import { LangToggle, useI18n } from "./lib/i18n.js";
 import { cn } from "./lib/utils.js";
 
@@ -351,7 +351,7 @@ export function App() {
 
             <div className="ml-auto flex items-center gap-3">
               <span className="hidden md:inline font-mono-tech text-xs text-[var(--ink-muted)]">
-                v{status?.version ?? "1.2.0"}
+                v{status?.version ?? APP_VERSION}
               </span>
               <LangToggle />
             </div>

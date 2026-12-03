@@ -1,4 +1,5 @@
 import {
+  DONT_LEAK_VERSION,
   PII_RULES,
   SECRET_RULES,
   execAll,
@@ -252,7 +253,7 @@ export function createApp(opts: AppOptions) {
   app.get("/api/status", (c) =>
     c.json({
       ok: true,
-      version: "1.2.0",
+      version: DONT_LEAK_VERSION,
       config: configPath(),
       policy: resolvedPolicy(),
       vault: getVaultStatus(),

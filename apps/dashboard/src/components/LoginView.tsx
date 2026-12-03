@@ -1,6 +1,6 @@
 import { Eye, EyeOff } from "lucide-react";
 import * as React from "react";
-import { ApiError, apiFetch, setCsrfToken } from "../lib/api.js";
+import { APP_VERSION, ApiError, apiFetch, setCsrfToken } from "../lib/api.js";
 import { LangToggle, useI18n } from "../lib/i18n.js";
 import { Button, Input, Label } from "./ui/primitives.js";
 
@@ -203,7 +203,7 @@ export function LoginView({ setupRequired, onAuthenticated }: LoginViewProps) {
 
       <footer className="border-t border-[var(--border-subtle)] px-4 py-3.5 text-xs text-[var(--ink-muted)] sm:px-8">
         <div className="mx-auto flex max-w-4xl flex-wrap justify-between gap-2">
-          <span>Don&apos;t Leak v1.2.0</span>
+          <span>Don&apos;t Leak v{APP_VERSION}</span>
           <span>{t.shell.footerNote}</span>
         </div>
       </footer>

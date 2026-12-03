@@ -1,6 +1,6 @@
 {
   "name": "dont-leak-dashboard",
-  "version": "0.3.0",
+  "version": "1.2.2",
   "type": "module",
   "engines": {
     "node": ">=22.13"

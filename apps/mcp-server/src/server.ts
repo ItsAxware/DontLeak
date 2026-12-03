@@ -3,6 +3,7 @@ import { CLI_COMMANDS, runCli } from "@dont-leak/cli";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
+  DONT_LEAK_VERSION,
   PII_RULES,
   SECRET_RULES,
   execAll,
@@ -37,7 +38,7 @@ if (firstNonFlag && CLI_COMMANDS.has(firstNonFlag)) {
 }
 
 const admin = process.argv.includes("--allow-admin");
-const server = new McpServer({ name: "dont-leak", version: "1.2.0" });
+const server = new McpServer({ name: "dont-leak", version: DONT_LEAK_VERSION });
 
 const text = (o: unknown, isError = false) => ({
   content: [{ type: "text" as const, text: JSON.stringify(o, null, 2) }],
@@ -291,7 +292,7 @@ if (admin) {
 }
 
 server.tool("get_server_status", "Server status.", {}, async () =>
-  text({ name: "dont-leak", version: "1.2.0", admin, config: configPath(), vault: getVaultStatus() }),
+  text({ name: "dont-leak", version: DONT_LEAK_VERSION, admin, config: configPath(), vault: getVaultStatus() }),
 );
 
 // ---- Safe MCP Resources (metadata only, never sensitive values) ----
@@ -300,7 +301,7 @@ const resJson = (uri: string, data: unknown) => ({
 });
 
 server.resource("status", "sanitizer://status", async (uri) =>
-  resJson(uri.href, { name: "dont-leak", version: "1.2.0", admin, config: configPath(), vault: getVaultStatus() }),
+  resJson(uri.href, { name: "dont-leak", version: DONT_LEAK_VERSION, admin, config: configPath(), vault: getVaultStatus() }),
 );
 
 server.resource("policies", "sanitizer://policies", async (uri) =>

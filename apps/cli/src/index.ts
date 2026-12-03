@@ -1,6 +1,7 @@
 import * as clack from "@clack/prompts";
 import {
   ALL_COUNTRY_PROFILES,
+  DONT_LEAK_VERSION,
   makeRe2,
   parseConfig,
   type Action,
@@ -390,7 +391,7 @@ export async function runCli(argv: string[]): Promise<number> {
   const cmd = cleanArgs[0] ?? "help";
 
   if (cmd === "version" || cmd === "--version" || cmd === "-v") {
-    console.log("1.2.0");
+    console.log(DONT_LEAK_VERSION);
     return 0;
   }
 
