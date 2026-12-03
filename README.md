@@ -1,4 +1,11 @@
-# Don't Leak
+<p align="center">
+  <picture>
+    <img src="assets/dontleak-banner.png" alt="dontleak" width="100%" />
+  </picture>
+</p>
+
+<div align="center">
+
 
 Local-first PII redaction, secret redaction, linear-time custom regex (RE2), and blocked-words management exposed through an MCP Server, a bilingual (ID/EN) Web Dashboard, and a CLI.
 
