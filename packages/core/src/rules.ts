@@ -1,3 +1,4 @@
+import { isIPv6 } from "node:net";
 import type { Rule } from "./types.js";
 
 export function luhn(s: string): boolean {
@@ -41,37 +42,73 @@ export function validNik(s: string): boolean {
   return ID_PROVINCES.has(prov) && kab >= 1 && kec >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= maxDay && serial >= 1;
 }
 
+const IBAN_COUNTRIES = new Set([
+  "AD", "AE", "AL", "AT", "AZ", "BA", "BE", "BG", "BH", "BR", "BY", "CH", "CR", "CY", "CZ",
+  "DE", "DK", "DO", "EE", "EG", "ES", "FI", "FO", "FR", "GB", "GE", "GI", "GL", "GR", "GT",
+  "HR", "HU", "IE", "IL", "IQ", "IS", "IT", "JO", "KW", "KZ", "LB", "LC", "LI", "LT", "LU",
+  "LV", "MC", "MD", "ME", "MK", "MR", "MT", "MU", "NL", "NO", "PK", "PL", "PS", "PT", "QA",
+  "RO", "RS", "SA", "SC", "SE", "SI", "SK", "SM", "ST", "SV", "TL", "TN", "TR", "UA", "VA",
+  "VG", "XK",
+]);
+
+/** ISO 13616 IBAN validation with MOD-97 checksum. */
+export function validIban(s: string): boolean {
+  const clean = s.replace(/\s+/g, "").toUpperCase();
+  if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(clean)) return false;
+  if (!IBAN_COUNTRIES.has(clean.slice(0, 2))) return false;
+  const rearranged = clean.slice(4) + clean.slice(0, 4);
+  let digits = "";
+  for (let i = 0; i < rearranged.length; i++) {
+    const code = rearranged.charCodeAt(i);
+    digits += code >= 65 && code <= 90 ? String(code - 55) : rearranged[i];
+  }
+  return BigInt(digits) % 97n === 1n;
+}
+
 function validIpv4(s: string): boolean {
   return s.split(".").every((p) => Number(p) <= 255 && String(Number(p)) === p);
 }
 
 export const PII_RULES: Rule[] = [
   {
-    id: "pii.email", category: "pii", label: "EMAIL", severity: "medium",
+    id: "pii.email", category: "pii", label: "EMAIL", severity: "medium", profiles: ["intl", "id", "us", "eu"],
     pattern: /(?:(?<=mailto:)|(?<![:/A-Za-z0-9._%+-]))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g,
   },
   {
-    id: "pii.phone.id", category: "pii", label: "PHONE", severity: "medium",
+    id: "pii.phone.id", category: "pii", label: "PHONE", severity: "medium", profiles: ["id"],
     pattern: /(?<![\d])(?:\+62|62|0)8[1-9]\d{7,10}(?!\d)/g,
   },
   {
-    id: "pii.nik", category: "pii", label: "NIK", severity: "high",
+    id: "pii.phone.intl", category: "pii", label: "PHONE", severity: "medium", profiles: ["intl", "us", "eu"],
+    pattern: /(?<![\w+])\+1[2-9]\d{9}(?!\d)|(?<![\w+])\+(?:[2-57-9]\d|6[013-9])\d{6,12}(?!\d)/g,
+  },
+  {
+    id: "pii.nik", category: "pii", label: "NIK", severity: "high", profiles: ["id"],
     pattern: /(?<!\d)\d{16}(?!\d)/g, validate: validNik,
   },
   {
-    id: "pii.npwp", category: "pii", label: "NPWP", severity: "high",
+    id: "pii.npwp", category: "pii", label: "NPWP", severity: "high", profiles: ["id"],
     pattern: /(?<!\d)\d{2}\.\d{3}\.\d{3}\.\d-\d{3}\.\d{3}(?!\d)/g,
   },
   {
-    id: "pii.card", category: "pii", label: "CARD", severity: "critical",
-    pattern: /(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g, validate: luhn,
+    id: "pii.iban", category: "pii", label: "IBAN", severity: "high", profiles: ["eu"],
+    pattern: /\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b/g, validate: validIban,
   },
   {
-    id: "pii.ipv4", category: "pii", label: "IP", severity: "low",
+    id: "pii.card", category: "pii", label: "CARD", severity: "critical", profiles: ["intl", "id", "us", "eu"],
+    pattern: /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g, validate: luhn,
+  },
+  {
+    id: "pii.ipv4", category: "pii", label: "IP", severity: "low", profiles: ["intl", "id", "us", "eu"],
     pattern: /(?<![A-Za-z\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g, validate: validIpv4,
   },
   {
-    id: "pii.ssn.us", category: "pii", label: "SSN", severity: "high",
+    id: "pii.ipv6", category: "pii", label: "IP", severity: "low", profiles: ["intl", "id", "us", "eu"],
+    pattern: /(?<![:\w])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![:\w])/g,
+    validate: isIPv6,
+  },
+  {
+    id: "pii.ssn.us", category: "pii", label: "SSN", severity: "high", profiles: ["us"],
     pattern: /(?<!\d)(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)/g,
   },
 ];
@@ -102,5 +139,5 @@ export const SECRET_RULES: Rule[] = [
   { id: "secret.assignment", category: "secret", label: "PASSWORD", severity: "high",
     pattern: /\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["']?([^\s"',;]{6,})/gid,
     group: 1,
-    validate: (m) => !/^(?:<[^>]+>|\*+|x+|your[_-].*|changeme|example|null|none|true|false)$/i.test(m) },
+    validate: (m) => !/^(?:<[^>]+>|\[[^\]]+\]|\*+|x+|your[_-].*|changeme|example|null|none|true|false)$/i.test(m) },
 ];

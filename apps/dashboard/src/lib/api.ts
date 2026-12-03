@@ -1,6 +1,7 @@
 export type Action = "warn" | "mask" | "redact" | "block";
 export type Category = "pii" | "secret" | "custom_regex" | "blocked_words";
 export type Severity = "low" | "medium" | "high" | "critical";
+export type CountryProfile = "id" | "us" | "eu" | "intl";
 
 export interface CustomRule {
   id: string;
@@ -10,6 +11,7 @@ export interface CustomRule {
   case_insensitive: boolean;
   severity: Severity;
   action: Action;
+  replacement?: string;
   enabled: boolean;
 }
 
@@ -18,12 +20,20 @@ export interface BlockedWordItem {
   group: string;
   match: "whole_word" | "phrase" | "exact";
   action: Action;
+  replacement?: string;
+}
+
+export interface AllowlistItem {
+  value: string;
+  kind: "literal" | "regex";
+  description?: string;
 }
 
 export interface Policy {
   name: string;
   actions: Record<Category, Action>;
   enabled: Record<Category, boolean>;
+  countryProfiles: CountryProfile[];
   failMode: "closed" | "open";
   maxInputBytes: number;
 }
@@ -32,6 +42,7 @@ export interface ConfigData {
   policy: Partial<Policy>;
   rules: CustomRule[];
   blocked_words: BlockedWordItem[];
+  allowlist: AllowlistItem[];
 }
 
 export interface OverviewData {
@@ -61,6 +72,7 @@ export interface BuiltinRuleInfo {
   id: string;
   label: string;
   severity: Severity;
+  profiles?: CountryProfile[];
 }
 
 export interface StatusData {

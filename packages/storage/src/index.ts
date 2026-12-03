@@ -67,6 +67,7 @@ export function resolvedPolicy(c: Config = loadConfig()): Policy {
     ...(c.policy.name && { name: c.policy.name }),
     ...(c.policy.failMode && { failMode: c.policy.failMode }),
     ...(c.policy.maxInputBytes && { maxInputBytes: c.policy.maxInputBytes }),
+    ...(c.policy.countryProfiles && { countryProfiles: [...new Set(c.policy.countryProfiles)] }),
     actions: { ...DEFAULT_POLICY.actions, ...c.policy.actions },
     enabled: { ...DEFAULT_POLICY.enabled, ...c.policy.enabled },
   };
@@ -170,18 +171,37 @@ export function mutateConfig(fn: (c: Config) => void): Config {
   return parsed;
 }
 
+function cleanOptionalFields(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;
+    if ((k === "replacement" || k === "description") && (v === "" || v === null)) continue;
+    out[k] = typeof v === "string" && (k === "replacement" || k === "description") ? v.trim() : v;
+  }
+  return out;
+}
+
 export const addRule = (rule: Record<string, unknown> & { id: string }) =>
   mutateConfig((c) => {
     if (c.rules.some((r) => r.id === rule.id)) throw new Error(`rule ${rule.id} already exists`);
-    c.rules.push(Object.fromEntries(Object.entries(rule).filter(([, v]) => v !== undefined)) as never);
+    c.rules.push(cleanOptionalFields(rule) as never);
   });
 
 export const updateRule = (id: string, patch: Record<string, unknown>) =>
   mutateConfig((c) => {
     const idx = c.rules.findIndex((r) => r.id === id);
     if (idx < 0) throw new Error(`rule ${id} not found`);
-    const clean = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
-    c.rules[idx] = { ...c.rules[idx]!, ...clean, id } as never;
+    const next: Record<string, unknown> = { ...c.rules[idx]! };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      if ((k === "replacement" || k === "description") && (v === "" || v === null || (typeof v === "string" && !v.trim()))) {
+        delete next[k];
+      } else {
+        next[k] = typeof v === "string" && (k === "replacement" || k === "description") ? v.trim() : v;
+      }
+    }
+    next.id = id;
+    c.rules[idx] = next as never;
   });
 
 export const removeRule = (id: string) =>
@@ -198,7 +218,7 @@ export const setRuleEnabled = (id: string, enabled: boolean) =>
     r.enabled = enabled;
   });
 
-export const addWord = (w: { value: string; group?: string; match?: string; action?: string }) =>
+export const addWord = (w: { value: string; group?: string; match?: string; action?: string; replacement?: string }) =>
   mutateConfig((c) => {
     const norm = w.value.trim().normalize("NFKC");
     if (!norm) throw new Error("blocked word cannot be empty");
@@ -209,17 +229,37 @@ export const addWord = (w: { value: string; group?: string; match?: string; acti
         (matchMode === "exact" ? x.value === norm : x.value.toLowerCase() === norm.toLowerCase()),
     );
     if (dup) throw new Error(`blocked word "${norm}" already exists`);
-    c.blocked_words.push(
-      Object.fromEntries(Object.entries({ ...w, value: norm }).filter(([, v]) => v !== undefined)) as never,
-    );
+    c.blocked_words.push(cleanOptionalFields({ ...w, value: norm }) as never);
   });
 
-export const removeWord = (value: string) =>
+export const removeWord = (value: string, match?: string) =>
   mutateConfig((c) => {
     const norm = value.trim().normalize("NFKC");
     const n = c.blocked_words.length;
-    c.blocked_words = c.blocked_words.filter((w) => w.value !== norm);
+    c.blocked_words = c.blocked_words.filter((w) => {
+      if (match && w.match !== match) return true;
+      const same = w.match === "exact" ? w.value === norm : w.value.toLowerCase() === norm.toLowerCase();
+      return !same;
+    });
     if (c.blocked_words.length === n) throw new Error("word not found");
+  });
+
+export const addAllowlist = (entry: { value: string; kind?: "literal" | "regex"; description?: string }) =>
+  mutateConfig((c) => {
+    const val = entry.value.trim();
+    if (!val) throw new Error("allowlist value cannot be empty");
+    const kind = entry.kind ?? "literal";
+    const dup = c.allowlist.some((x) => x.kind === kind && x.value.toLowerCase() === val.toLowerCase());
+    if (dup) throw new Error(`allowlist entry "${val}" already exists`);
+    c.allowlist.push(cleanOptionalFields({ value: val, kind, description: entry.description }) as never);
+  });
+
+export const removeAllowlist = (value: string, kind?: "literal" | "regex") =>
+  mutateConfig((c) => {
+    const val = value.trim().toLowerCase();
+    const n = c.allowlist.length;
+    c.allowlist = c.allowlist.filter((a) => !((!kind || a.kind === kind) && a.value.toLowerCase() === val));
+    if (c.allowlist.length === n) throw new Error("allowlist entry not found");
   });
 
 export const updatePolicy = (patch: PolicyPatch) => {
@@ -237,6 +277,7 @@ export const updatePolicy = (patch: PolicyPatch) => {
       ...(valid.name !== undefined && { name: valid.name }),
       ...(valid.failMode !== undefined && { failMode: valid.failMode }),
       ...(valid.maxInputBytes !== undefined && { maxInputBytes: valid.maxInputBytes }),
+      ...(valid.countryProfiles !== undefined && { countryProfiles: [...new Set(valid.countryProfiles)] }),
       actions: { ...c.policy.actions, ...valid.actions },
       enabled: { ...c.policy.enabled, ...valid.enabled },
     };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createEngine, luhn, validNik } from "../src/index.js";
+import { DEFAULT_POLICY, createEngine, luhn, validNik } from "../src/index.js";
 
 const eng = createEngine({
   blockedWords: [
@@ -53,13 +53,7 @@ describe("sanitize", () => {
   });
   it("fails closed on oversize input", () => {
     const e = createEngine({
-      policy: {
-        name: "t",
-        actions: { pii: "redact", secret: "redact", custom_regex: "redact", blocked_words: "block" },
-        enabled: { pii: true, secret: true, custom_regex: true, blocked_words: true },
-        failMode: "closed",
-        maxInputBytes: 5,
-      },
+      policy: { ...DEFAULT_POLICY, name: "t", maxInputBytes: 5 },
     });
     const r = e.sanitize("hello world");
     expect(r.status).toBe("error");

@@ -7,6 +7,7 @@ import {
   toEngineOptions,
 } from "@dont-leak/core";
 import {
+  addAllowlist,
   addRule,
   addWord,
   audit,
@@ -18,6 +19,7 @@ import {
   loadConfig,
   overview,
   recentAudit,
+  removeAllowlist,
   removeRule,
   removeWord,
   resolvedPolicy,
@@ -250,11 +252,11 @@ export function createApp(opts: AppOptions) {
   app.get("/api/status", (c) =>
     c.json({
       ok: true,
-      version: "1.0.0",
+      version: "1.1.0",
       config: configPath(),
       policy: resolvedPolicy(),
       builtinRules: {
-        pii: PII_RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity })),
+        pii: PII_RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity, profiles: r.profiles })),
         secret: SECRET_RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity })),
       },
     }),
@@ -335,8 +337,24 @@ export function createApp(opts: AppOptions) {
 
   app.post("/api/blocked-words", async (c) => c.json(addWord(await c.req.json())));
   app.post("/api/blocked-words/delete", async (c) => {
-    const body = z.object({ value: z.string().min(1) }).parse(await c.req.json());
-    return c.json(removeWord(body.value));
+    const body = z
+      .object({
+        value: z.string().min(1),
+        match: z.enum(["whole_word", "phrase", "exact"]).optional(),
+      })
+      .parse(await c.req.json());
+    return c.json(removeWord(body.value, body.match));
+  });
+
+  app.post("/api/allowlist", async (c) => c.json(addAllowlist(await c.req.json())));
+  app.post("/api/allowlist/delete", async (c) => {
+    const body = z
+      .object({
+        value: z.string().min(1),
+        kind: z.enum(["literal", "regex"]).optional(),
+      })
+      .parse(await c.req.json());
+    return c.json(removeAllowlist(body.value, body.kind));
   });
 
   app.post("/api/playground", async (c) => {

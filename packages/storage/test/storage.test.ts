@@ -26,11 +26,39 @@ describe("storage", () => {
 
     s.updatePolicy({
       failMode: "open",
+      countryProfiles: ["id", "intl"],
       actions: { pii: "mask", secret: "block", custom_regex: "redact", blocked_words: "block" },
     });
     expect(s.resolvedPolicy().failMode).toBe("open");
+    expect(s.resolvedPolicy().countryProfiles).toEqual(["id", "intl"]);
     expect(s.resolvedPolicy().actions.pii).toBe("mask");
     expect(s.listBackups().some((b) => b.name.startsWith("auto-policy-"))).toBe(true);
+  });
+
+  it("allowlist CRUD, custom replacement clearing, and match-scoped word deletion", () => {
+    s.addRule({ id: "tkt", label: "TICKET", pattern: "TKT-[0-9]+", replacement: "[TICKET]" });
+    expect(s.loadConfig().rules[0]!.replacement).toBe("[TICKET]");
+    s.updateRule("tkt", { replacement: "" });
+    expect(s.loadConfig().rules[0]!.replacement).toBeUndefined();
+    s.removeRule("tkt");
+
+    s.addWord({ value: "ProjectX", match: "whole_word", action: "redact", replacement: "[INTERNAL]" });
+    s.addWord({ value: "ProjectX", match: "exact", action: "block" });
+    expect(s.loadConfig().blocked_words).toHaveLength(2);
+    s.removeWord("projectx", "whole_word");
+    expect(s.loadConfig().blocked_words).toHaveLength(1);
+    expect(s.loadConfig().blocked_words[0]!.match).toBe("exact");
+    s.removeWord("ProjectX", "exact");
+
+    s.addAllowlist({ value: "@example.com", kind: "literal", description: "test domain" });
+    s.addAllowlist({ value: "EMP-000[0-9]{3}", kind: "regex" });
+    expect(() => s.addAllowlist({ value: "@EXAMPLE.COM", kind: "literal" })).toThrow(/exists/);
+    expect(() => s.addAllowlist({ value: "(?=bad)", kind: "regex" })).toThrow();
+    expect(s.loadConfig().allowlist).toHaveLength(2);
+    s.removeAllowlist("@example.com", "literal");
+    expect(s.loadConfig().allowlist).toHaveLength(1);
+    s.removeAllowlist("emp-000[0-9]{3}", "regex");
+    expect(s.loadConfig().allowlist).toHaveLength(0);
   });
 
   it("manual backup, rollback restore, invalid YAML rejection, and path-traversal guard", () => {

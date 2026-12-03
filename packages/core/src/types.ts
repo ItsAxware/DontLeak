@@ -1,6 +1,9 @@
 export type Severity = "low" | "medium" | "high" | "critical";
 export type Action = "warn" | "mask" | "redact" | "block";
 export type Category = "pii" | "secret" | "custom_regex" | "blocked_words";
+export type CountryProfile = "id" | "us" | "eu" | "intl";
+
+export const ALL_COUNTRY_PROFILES: CountryProfile[] = ["id", "us", "eu", "intl"];
 
 export interface Finding {
   ruleId: string;
@@ -12,6 +15,8 @@ export interface Finding {
   severity: Severity;
   confidence: number;
   action: Action;
+  /** Optional custom placeholder when action is "redact", e.g. "[RESTRICTED]" */
+  replacement?: string;
 }
 
 export interface Rule {
@@ -20,6 +25,9 @@ export interface Rule {
   label: string;
   severity: Severity;
   action?: Action;
+  replacement?: string;
+  /** For PII rules, restricts rule execution to matching active country profiles. */
+  profiles?: CountryProfile[];
   pattern: RegExp; // must have the "g" flag
   /** Return false to reject a candidate (false-positive reduction). */
   validate?: (match: string) => boolean;
@@ -27,11 +35,19 @@ export interface Rule {
   group?: number;
 }
 
+export interface AllowlistEntry {
+  value: string;
+  kind: "literal" | "regex";
+  description?: string;
+}
+
 export interface Policy {
   name: string;
   /** Action per category. */
   actions: Record<Category, Action>;
   enabled: Record<Category, boolean>;
+  /** Active country profiles for PII detectors. */
+  countryProfiles: CountryProfile[];
   failMode: "closed" | "open";
   maxInputBytes: number;
 }

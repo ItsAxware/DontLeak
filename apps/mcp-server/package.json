@@ -1,6 +1,6 @@
 {
   "name": "dont-leak-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local-first PII redaction, secret redaction, RE2 custom regex, and blocked-words MCP Server, Web Dashboard, and CLI.",
   "license": "MIT",
   "author": "ItsAxware",

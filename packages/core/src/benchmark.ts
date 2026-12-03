@@ -17,11 +17,14 @@ export const BENCHMARK_CASES: BenchmarkCase[] = [
   { id: "id-nik-female", group: "pii-id", input: "Data KTP: 3171014507900003 atas nama pemohon.", expectedLabels: ["NIK"] },
   { id: "id-npwp", group: "pii-id", input: "NPWP wajib pajak: 01.234.567.8-901.000 terdaftar.", expectedLabels: ["NPWP"] },
 
-  // Positive PII: US & International
+  // Positive PII: US, EU & International
   { id: "us-ssn", group: "pii-intl", input: "Applicant SSN 123-45-6789 on file.", expectedLabels: ["SSN"] },
+  { id: "us-phone", group: "pii-intl", input: "US support line +14155552671 active.", expectedLabels: ["PHONE"] },
+  { id: "eu-iban", group: "pii-eu", input: "Wire transfer IBAN DE89 3704 0044 0532 0130 00 settled.", expectedLabels: ["IBAN"] },
   { id: "intl-card-visa", group: "pii-intl", input: "Card 4111 1111 1111 1111 charged.", expectedLabels: ["CARD"] },
   { id: "intl-card-mc", group: "pii-intl", input: "Backup card 5555-5555-5555-4444 active.", expectedLabels: ["CARD"] },
   { id: "intl-ipv4", group: "pii-intl", input: "Client connected from 192.168.10.45 port 443.", expectedLabels: ["IP"] },
+  { id: "intl-ipv6", group: "pii-intl", input: "Upstream node 2001:0db8:85a3::8a2e:0370:7334 healthy.", expectedLabels: ["IP"] },
 
   // Positive Secrets (prefixes concatenated so GitHub Push Protection does not flag synthetic test fixtures)
   { id: "sec-aws", group: "secret", input: "AWS_ACCESS_KEY_ID=AKIA" + "IOSFODNN7EXAMPLE", expectedLabels: ["AWS_ACCESS_KEY"] },
@@ -53,6 +56,8 @@ export const BENCHMARK_CASES: BenchmarkCase[] = [
   { id: "neg-blocked-substring", group: "negative", input: "Declassified public archive from 1998.", expectedLabels: [] },
   { id: "neg-code-snippet", group: "negative", input: "function add(a: number, b: number) { return a + b; }", expectedLabels: [] },
   { id: "neg-sha256", group: "negative", input: "sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", expectedLabels: [] },
+  { id: "neg-iban-bad-mod97", group: "negative", input: "Invalid account DE00 3704 0044 0532 0130 00 rejected.", expectedLabels: [] },
+  { id: "neg-time-colons", group: "negative", input: "Window scheduled at 14:30:05 UTC.", expectedLabels: [] },
   { id: "neg-prose-id", group: "negative", input: "Rapat evaluasi triwulan ketiga dilaksanakan pada pukul 14.30 WIB di ruang utama.", expectedLabels: [] },
 ];
 

@@ -1,5 +1,13 @@
 import * as clack from "@clack/prompts";
-import { makeRe2, parseConfig, type Action, type Category, type Config } from "@dont-leak/core";
+import {
+  ALL_COUNTRY_PROFILES,
+  makeRe2,
+  parseConfig,
+  type Action,
+  type Category,
+  type Config,
+  type CountryProfile,
+} from "@dont-leak/core";
 import {
   auditDbPath,
   backupsDir,
@@ -74,10 +82,11 @@ export function runDiagnostics(adminFlag = false): { ok: boolean; checks: Doctor
 
   try {
     const c = loadConfig();
+    const profiles = (c.policy.countryProfiles ?? ALL_COUNTRY_PROFILES).join(",");
     checks.push({
       name: "config",
       ok: true,
-      detail: `${configPath()} (${c.rules.length} custom rules, ${c.blocked_words.length} blocked words)`,
+      detail: `${configPath()} (${c.rules.length} custom rules, ${c.blocked_words.length} blocked words, ${c.allowlist.length} allowlist, profiles: ${profiles})`,
     });
   } catch (e) {
     checks.push({ name: "config", ok: false, detail: (e as Error).message });
@@ -135,7 +144,7 @@ async function runSetup(args: string[]): Promise<number> {
   const enabledList = await clack.multiselect<Category>({
     message: "Select active detector categories:",
     options: [
-      { value: "pii", label: "PII (Email, Phone, NIK, NPWP, Card, IPv4, SSN)" },
+      { value: "pii", label: "PII (Email, Phone, NIK, NPWP, Card, IBAN, IPv4/IPv6, SSN)" },
       { value: "secret", label: "Secrets (API Keys, Tokens, JWT, Private Keys, DB URLs)" },
       { value: "custom_regex", label: "Custom Regex (RE2)" },
       { value: "blocked_words", label: "Blocked Words & Phrases" },
@@ -144,6 +153,22 @@ async function runSetup(args: string[]): Promise<number> {
     required: true,
   });
   if (clack.isCancel(enabledList)) {
+    clack.cancel("Setup dibatalkan.");
+    return 1;
+  }
+
+  const countryProfiles = await clack.multiselect<CountryProfile>({
+    message: "Select active PII country profiles:",
+    options: [
+      { value: "id", label: "Indonesia (NIK, NPWP, +62 / 08xx Phone)" },
+      { value: "us", label: "United States (SSN, NANP Phone)" },
+      { value: "eu", label: "European Union (IBAN ISO 13616)" },
+      { value: "intl", label: "International (Email, Card, IPv4/IPv6, E.164 Phone)" },
+    ],
+    initialValues: base.policy.countryProfiles ?? ALL_COUNTRY_PROFILES,
+    required: true,
+  });
+  if (clack.isCancel(countryProfiles)) {
     clack.cancel("Setup dibatalkan.");
     return 1;
   }
@@ -202,6 +227,7 @@ async function runSetup(args: string[]): Promise<number> {
       name: preset.name,
       failMode,
       maxInputBytes: base.policy.maxInputBytes ?? 1_000_000,
+      countryProfiles,
       actions: preset.actions,
       enabled: {
         pii: enabledSet.has("pii"),
@@ -212,6 +238,7 @@ async function runSetup(args: string[]): Promise<number> {
     },
     rules: base.rules,
     blocked_words: base.blocked_words,
+    allowlist: base.allowlist,
   };
 
   saveConfig(nextConfig);

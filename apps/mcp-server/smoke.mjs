@@ -29,9 +29,19 @@ await s.c.close();
 
 s = await session(["--allow-admin"]);
 assert((await s.call("manage_detection_rules", { op: "add", id: "emp", label: "EMPLOYEE_ID", pattern: "EMP-[0-9]{6}" })).ok);
-assert((await s.call("manage_blocked_words", { op: "add", value: "project phoenix", action: "redact" })).ok);
+assert(
+  (await s.call("manage_blocked_words", {
+    op: "add",
+    value: "project phoenix",
+    action: "redact",
+    replacement: "[CODENAME]",
+  })).ok,
+);
+assert((await s.call("manage_allowlist", { op: "add", value: "@example.com", kind: "literal" })).ok);
 assert.equal((await s.call("manage_detection_rules", { op: "add", id: "bad", pattern: "(?=x)" })).ok, false);
-const r = await s.call("sanitize_content", { content: "EMP-123456 about Project Phoenix" });
-assert.equal(r.output, "<EMPLOYEE_ID_001> about <BLOCKED_WORD_001>");
+const r = await s.call("sanitize_content", {
+  content: "EMP-123456 about Project Phoenix from dev@example.com and real@corp.id",
+});
+assert.equal(r.output, "<EMPLOYEE_ID_001> about [CODENAME] from dev@example.com and <EMAIL_001>");
 console.log("smoke ok");
 await s.c.close();

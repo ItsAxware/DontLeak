@@ -104,4 +104,38 @@ describe("dashboard api with scrypt session + CSRF", () => {
     expect((await post("/api/config/restore", { name: snapName })).status).toBe(200);
     expect((await (await post("/api/playground", { content: "a@b.co" })).json()).output).toBe("**b.co");
   });
+
+  it("supports allowlist CRUD, countryProfiles filtering, and custom replacement placeholders", async () => {
+    await req("/api/policy", {
+      method: "PUT",
+      body: JSON.stringify({
+        countryProfiles: ["id", "intl"],
+        actions: { pii: "redact", secret: "redact", custom_regex: "redact", blocked_words: "block" },
+      }),
+    });
+
+    // EU IBAN skipped when only id+intl profiles are active; ID NIK still redacted.
+    const noEu = await (await post("/api/playground", { content: "IBAN DE89370400440532013000 NIK 3171014507900003" })).json();
+    expect(noEu.output).toBe("IBAN DE89370400440532013000 NIK <NIK_001>");
+
+    // Allowlist skips redact on @example.com, while custom replacement applies on rules & redact words.
+    expect((await post("/api/allowlist", { value: "@example.com", kind: "literal", description: "test domain" })).status).toBe(200);
+    expect((await post("/api/rules", { id: "tkt", label: "TICKET", pattern: "TKT-[0-9]{4}", replacement: "[TICKET]" })).status).toBe(200);
+    expect((await post("/api/blocked-words", { value: "ProjectGaruda", match: "whole_word", action: "redact", replacement: "[CODENAME]" })).status).toBe(200);
+    expect((await post("/api/blocked-words", { value: "ProjectGaruda", match: "exact", action: "block" })).status).toBe(200);
+
+    const mixed = await (await post("/api/playground", { content: "dev@example.com real@corp.id TKT-1024 projectgaruda" })).json();
+    expect(mixed.output).toBe("dev@example.com <EMAIL_001> [TICKET] [CODENAME]");
+
+    // Block always overrides allowlist (exact case match triggers block).
+    expect((await post("/api/allowlist", { value: "ProjectGaruda", kind: "literal" })).status).toBe(200);
+    const blocked = await (await post("/api/playground", { content: "ProjectGaruda" })).json();
+    expect(blocked.status).toBe("blocked");
+
+    // Match-scoped word delete + allowlist delete.
+    expect((await post("/api/blocked-words/delete", { value: "ProjectGaruda", match: "exact" })).status).toBe(200);
+    const afterDelete = await (await post("/api/playground", { content: "ProjectGaruda" })).json();
+    expect(afterDelete.status).toBe("clean"); // now redact word remains, and allowlist skips non-block!
+    expect((await post("/api/allowlist/delete", { value: "ProjectGaruda", kind: "literal" })).status).toBe(200);
+  });
 });

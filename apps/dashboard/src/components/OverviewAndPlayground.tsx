@@ -192,7 +192,7 @@ export function PlaygroundSection() {
 
   function fillSample() {
     setContent(
-      `${t.playground.sampleHeader}\nEmail: user.test@company.id | Phone: +6281234567890\nNIK: 3171014507900003\nDATABASE_URL=postgres://app:samplePass99@localhost:5432/main\nSTRIPE_KEY=sk_test_0000000000sample`,
+      `${t.playground.sampleHeader}\nEmail: user.test@company.id | Phone: +6281234567890\nNIK: 3171014507900003 | IBAN: DE89370400440532013000 | IPv6: 2001:db8::8a2e:370:7334\nDATABASE_URL=postgres://app:samplePass99@localhost:5432/main\nSTRIPE_KEY=sk_test_0000000000sample`,
     );
     setResult(null);
     setError(null);

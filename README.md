@@ -32,7 +32,7 @@ npx -y dont-leak-mcp dashboard
 }
 ```
 
-Pass `"--allow-admin"` in `args` only if you explicitly want the AI client to add or remove custom regex rules and blocked words.
+Pass `"--allow-admin"` in `args` only if you explicitly want the AI client to add, update, or remove custom regex rules, blocked words, and allowlist exclusions.
 
 ## Architecture
 
@@ -89,6 +89,11 @@ policy:
   name: default
   failMode: closed
   maxInputBytes: 1000000
+  countryProfiles:
+    - id
+    - us
+    - eu
+    - intl
   enabled:
     pii: true
     secret: true
@@ -107,6 +112,7 @@ rules:
     case_insensitive: false
     severity: medium
     action: redact
+    replacement: "[EMPLOYEE_ID]"
     enabled: true
 
 blocked_words:
@@ -114,26 +120,33 @@ blocked_words:
     group: internal_project
     match: phrase
     action: block
+
+allowlist:
+  - value: "@example.com"
+    kind: literal
+    description: Internal synthetic domain
 ```
+
+Note: `allowlist` entries (`literal`, `@domain` suffix, or `regex` RE2) skip `warn`, `mask`, and `redact` findings, while rules or words with `action: block` always override the allowlist.
 
 ## Measured Benchmark (`pnpm benchmark`)
 
-Evaluated locally on Node.js `v26.14.0` (Windows x64) across the 36-case structured positive + lookalike negative test corpus (`packages/core/src/benchmark.ts`) and a `1.00 MB` (`1,049,616` bytes) mixed sanitization + output-validation payload:
+Evaluated locally on Node.js `v26.14.0` (Windows x64) across the 41-case structured positive + lookalike negative test corpus (`packages/core/src/benchmark.ts`) and a `1.00 MB` (`1,050,184` bytes) mixed sanitization + output-validation payload:
 
 | Metric | Measured Value |
 |---|---|
-| Structured corpus cases | `36` (`24` positive spans, `12` hard-negative lookalikes) |
-| Precision (corpus) | `1.0000` (`TP = 24`, `FP = 0`) |
+| Structured corpus cases | `41` (`27` positive spans, `14` hard-negative lookalikes) |
+| Precision (corpus) | `1.0000` (`TP = 27`, `FP = 0`) |
 | Recall (corpus) | `1.0000` (`FN = 0`) |
-| False-positive rate (lookalike negatives) | `0.0000` (`TN = 12`) |
-| `1 MB` sanitize + output validation time | `610.11 ms` (`1.64 MB/s`) |
-| Heap delta during `1 MB` pass | `6.13 MB` |
+| False-positive rate (lookalike negatives) | `0.0000` (`TN = 14`) |
+| `1 MB` sanitize + output validation time | `377.62 ms` (`2.65 MB/s`) |
+| Heap delta during `1 MB` pass | `8.54 MB` |
 
 Re-run anytime on your hardware with `pnpm benchmark`.
 
 ## Limitations & Security Scope
 
-- Structured PII rules validate format and checksums (Email, Indonesian phone numbers, NIK Kemendagri province/date, NPWP, Luhn payment cards, IPv4, US SSN). Unstructured free-text person names and street addresses are intentionally excluded from regex-only V1.0 rules to avoid false sense of security.
+- Structured PII rules validate format and checksums across active country profiles (`id`, `us`, `eu`, `intl`: Email, Indonesian/US/E.164 phone numbers, NIK Kemendagri province/date, NPWP, Luhn payment cards, ISO 13616 MOD-97 IBAN, IPv4/IPv6, US SSN). Unstructured free-text person names and street addresses are intentionally excluded from regex-only rules to avoid a false sense of security.
 - Fail-closed guarantees apply to content routed through `dont-leak` tools or APIs; manual MCP integration cannot intercept an AI client if the client chooses not to call the tool.
 - For network-exposed Dashboard deployments, keep Don't Leak behind a TLS reverse proxy and list the external `host:port` in `DASHBOARD_ALLOWED_HOSTS`.
 

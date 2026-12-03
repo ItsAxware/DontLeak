@@ -70,6 +70,9 @@ export function App() {
     },
   ];
 
+  const unreachableTextRef = React.useRef<string>(t.shell.apiUnreachable);
+  unreachableTextRef.current = t.shell.apiUnreachable;
+
   const checkSession = React.useCallback(async () => {
     setAuthState((prev) => ({ ...prev, checking: true, error: null }));
     try {
@@ -88,10 +91,10 @@ export function App() {
         checking: false,
         authenticated: false,
         setupRequired: false,
-        error: e instanceof ApiError ? e.message : t.shell.apiUnreachable,
+        error: e instanceof ApiError ? e.message : unreachableTextRef.current,
       });
     }
-  }, [t.shell.apiUnreachable]);
+  }, []);
 
   const loadStatus = React.useCallback(async () => {
     try {
@@ -348,7 +351,7 @@ export function App() {
 
             <div className="ml-auto flex items-center gap-3">
               <span className="hidden md:inline font-mono-tech text-xs text-[var(--ink-muted)]">
-                v{status?.version ?? "1.0.0"}
+                v{status?.version ?? "1.1.0"}
               </span>
               <LangToggle />
             </div>
