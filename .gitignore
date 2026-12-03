@@ -14,6 +14,7 @@ apps/mcp-server/LICENSE
 apps/mcp-server/smoke.mjs
 docs/
 DESIGN.md
+AGENTS.md
 
 # Local AI agent & editor workspace folders
 .agents/
