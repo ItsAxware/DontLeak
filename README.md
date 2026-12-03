@@ -6,10 +6,13 @@
 
 <div align="center">
 
+# Your Data. Your Control.
 
-Local-first PII redaction, secret redaction, linear-time custom regex (RE2), and blocked-words management exposed through an MCP Server, a bilingual (ID/EN) Web Dashboard, and a CLI.
+[![NPM Version](https://img.shields.io/npm/v/dont-leak-mcp)](https://www.npmjs.com/package/dont-leak-mcp)
+[![Node.js](https://img.shields.io/badge/Node.js-20.12%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white)](package.json)
+[![MIT license](https://img.shields.io/badge/license-MIT-f4c430?style=flat-square)](LICENSE)
 
-All components share one `@dont-leak/core` protection engine. Raw sensitive values are never written to SQLite audit logs.
+</div>
 
 ## Quick Start (`npx`)
 
