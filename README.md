@@ -28,10 +28,11 @@
 
 One developer prompt containing customer PII and production credentials, before and after passing through Don't Leak:
 
-| **Before: raw input sent to the AI** | **After: filtered locally by Don't Leak** |
-|:--|:--|
-| <pre lang="text">Debug failed webhook for budi.santoso@klien.co.id&#10;Applicant NIK: 3171014507900003&#10;Phone: +6281298765432&#10;DATABASE_URL=postgresql://app:Sup3rS3cret99@db.internal:5432/prod&#10;WEBHOOK_SECRET=whsec_9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3</pre> | <pre lang="text">Debug failed webhook for &lt;EMAIL_001&gt;&#10;Applicant NIK: &lt;NIK_001&gt;&#10;Phone: &lt;PHONE_001&gt;&#10;DATABASE_URL=&lt;DB_CREDENTIAL_001&gt;&#10;WEBHOOK_SECRET=&lt;HIGH_ENTROPY_SECRET_001&gt;</pre> |
-| Customer identity, database password, and signing secret enter the model context permanently. | Context stays readable and deterministic (`budi...` maps to `<EMAIL_001>` everywhere in the turn), while raw values stay on your machine. |
+<p align="center">
+  <picture>
+    <img src="https://github.com/ItsAxware/DontLeak/raw/main/assets/dontleak-compare.gif" alt="Don't Leak Compare" width="100%" />
+  </picture>
+</p>
 
 <details>
 <summary><strong>Click here for more before and after examples (Masking, Blocked phrases, Safe .env reader, Reversible Vault)</strong></summary>
