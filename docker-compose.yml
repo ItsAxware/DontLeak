@@ -1,5 +1,6 @@
 services:
   dont-leak:
+    image: ghcr.io/itsaxware/dontleak:latest
     build:
       context: .
       dockerfile: deployment/docker/Dockerfile

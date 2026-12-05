@@ -16,6 +16,8 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   DEFAULT_POLICY,
   createEngine,
+  detectDocumentExtension,
+  extractDocumentText,
   parseConfig,
   policyPatchSchema,
   serializeConfig,
@@ -24,6 +26,7 @@ import {
   type Policy,
   type PolicyPatch,
   type SanitizeResult,
+  type StructuredFormat,
 } from "@dont-leak/core";
 import { createVaultController, type VaultStatus } from "./vault.js";
 
@@ -448,9 +451,11 @@ export function executeProtection(
   mode: "sanitize" | "scan" = "sanitize",
   opts: {
     recordAudit?: boolean;
+    format?: StructuredFormat;
+    filePath?: string;
     tokenState?: { counters: Map<string, number>; seen: Map<string, string> };
   } = {},
-): SanitizeResult {
+): SanitizeResult & { resolvedFormat?: Exclude<StructuredFormat, "auto"> } {
   const shouldAudit = opts.recordAudit !== false;
   const cfg = loadConfig();
   const engineOpts = toEngineOptions(cfg);
@@ -463,15 +468,23 @@ export function executeProtection(
   }
 
   const useVault = Boolean(engineOpts.policy?.reversibleTokenization && isVaultInitialized());
-  const r = engine.sanitize(content, {
+  const callOpts = {
     ...(opts.tokenState ? { tokenState: opts.tokenState } : {}),
+    ...(opts.filePath ? { filePath: opts.filePath } : {}),
     ...(useVault
       ? {
-          makeToken: (label, cat) => {
+          makeToken: (label: string, cat: "pii" | "secret" | "custom_regex" | "blocked_words") => {
             const hex = randomBytes(3).toString("hex").toUpperCase();
             return cat === "secret" ? `<SECRET_${label}_V${hex}>` : `<${label}_V${hex}>`;
           },
-          onRedacted: (items) => {
+          onRedacted: (
+            items: Array<{
+              token: string;
+              value: string;
+              label: string;
+              category: "pii" | "secret" | "custom_regex" | "blocked_words";
+            }>,
+          ) => {
             try {
               sealVaultTokens(items, source);
             } catch (e) {
@@ -480,9 +493,63 @@ export function executeProtection(
           },
         }
       : {}),
-  });
+  };
+
+  if (opts.format && opts.format !== "text") {
+    const sr = engine.sanitizeStructured(content, opts.format, callOpts);
+    if (shouldAudit) audit(source, sr);
+    return sr;
+  }
+  if (!opts.format && opts.filePath) {
+    const sr = engine.sanitizeStructured(content, "auto", callOpts);
+    if (shouldAudit) audit(source, sr);
+    return sr;
+  }
+
+  const r = engine.sanitize(content, callOpts);
   if (shouldAudit) audit(source, r);
   return r;
+}
+
+export interface ReadableFileContent {
+  text: string;
+  isDocument: boolean;
+  documentFormat?: "pdf" | "docx" | "xlsx";
+  units?: number;
+}
+
+/** Reads a text file or extracts text from a local .pdf / .docx / .xlsx buffer safely in-process. */
+export function extractReadableBuffer(
+  buf: Buffer,
+  filePath: string,
+  maxBytes: number,
+): ReadableFileContent {
+  const docExt = detectDocumentExtension(filePath);
+  if (docExt) {
+    // Allow binary container files up to max(maxBytes * 4, 8 MB), while extracted text still obeys maxBytes.
+    const maxArchiveBytes = Math.max(maxBytes * 4, 8_000_000);
+    if (buf.length > maxArchiveBytes) {
+      throw new Error(`Document size (${buf.length}B) exceeds limit (${maxArchiveBytes}B).`);
+    }
+    const extracted = extractDocumentText(buf, docExt, { maxOutputBytes: maxBytes });
+    if (Buffer.byteLength(extracted.text, "utf8") > maxBytes) {
+      throw new Error(`Extracted document text exceeds maxInputBytes (${maxBytes}B).`);
+    }
+    return {
+      text: extracted.text,
+      isDocument: true,
+      documentFormat: extracted.format,
+      units: extracted.units,
+    };
+  }
+
+  if (buf.length > maxBytes) {
+    throw new Error(`File size (${buf.length}B) exceeds maxInputBytes (${maxBytes}B).`);
+  }
+  if (buf.includes(0)) {
+    throw new Error("Binary files are not supported (supported documents: .pdf, .docx, .xlsx).");
+  }
+  return { text: buf.toString("utf8"), isDocument: false };
 }
 
 export function recentAudit(limit = 100, status?: string): AuditRow[] {

@@ -1,3 +1,4 @@
+import { sanitizeStructuredContent, type StructuredFormat } from "./structured.js";
 import { NON_SECRET_KEY_PREFIX, PII_RULES, SECRET_RULES } from "./rules.js";
 import {
   ALL_COUNTRY_PROFILES,
@@ -337,5 +338,17 @@ export function createEngine(opts: EngineOptions = {}) {
     return { ...scanned, output };
   }
 
-  return { scan, sanitize, rules };
+  function sanitizeStructured(
+    input: string,
+    format: StructuredFormat = "auto",
+    callOpts?: SanitizeCallOptions & { filePath?: string },
+  ) {
+    return sanitizeStructuredContent(
+      { policy, scan, sanitize },
+      input,
+      { format, filePath: callOpts?.filePath, callOpts },
+    );
+  }
+
+  return { policy, scan, sanitize, sanitizeStructured, rules };
 }

@@ -51,8 +51,8 @@ Use this guide to pick an installation route, wire up automatic interception for
 One shared `@dont-leak/core` protection engine packaged with four interfaces:
 
 - **Core engine (`@dont-leak/core`):** Runs PII checksum validators, secret & contextual Shannon entropy detectors, linear-time `re2-wasm` custom rules, and NFKC-normalized blocked words. Resolves overlapping matches deterministically and validates sanitized output before returning it.
-- **MCP Server (`dont-leak-mcp`):** Exposes 9 local tools (`sanitize_text`, `inspect_text`, `read_sanitized_file`, `test_regex`, `get_protection_status`, plus 4 opt-in `--allow-admin` tools) over `stdio`.
-- **Automatic Interception (`setup-hooks` & `proxy`):** Enforces protection on every new session without waiting for the AI to call an MCP tool.
+- **MCP Server (`dont-leak-mcp`):** Exposes 11 local tools (`sanitize_content`, `redact_content`, `scan_content`, `read_sanitized_file` with JSON/YAML/.env/CSV structure preservation and `.pdf`/`.docx`/`.xlsx` extraction, `list_detection_rules`, `list_policies`, `get_sanitization_report`, `test_regex_rule`, plus 3 opt-in `--allow-admin` management tools) over `stdio`.
+- **Automatic Interception (`setup-hooks`, `scan`, & `proxy`):** Enforces protection on every new agent session and blocks accidental credential commits via `.git/hooks/pre-commit` without waiting for the AI to call an MCP tool.
 - **Bilingual Web Dashboard (`ID` / `EN`) & CLI:** Lets you test rules in the Playground, manage policies and snapshots, restore tokens from the Encrypted Token Vault, and view metadata-only SQLite WAL audit charts.
 
 Raw sensitive strings are never written to `audit.db`. Only rule labels, counts, timestamps, and action statuses are recorded.
@@ -490,9 +490,10 @@ npx -y dont-leak-mcp restore <snapshot-name-or-file.yaml>
 |---|---|
 | `dont-leak-mcp` | Start MCP Server over `stdio` (add `--allow-admin` for write tools) |
 | `dont-leak-mcp setup [--yes]` | Interactive setup wizard (or non-interactive safe defaults) |
+| `dont-leak-mcp scan [path...] [--staged] [--json]` | Scan files, folders, `.pdf`/`.docx`/`.xlsx` documents, or staged Git blobs (`--fail-on <any\|secret\|block>`) |
 | `dont-leak-mcp update [--check] [--hooks-only]` | Upgrade package, clean stale `_npx` cache, refresh installed hooks |
 | `dont-leak-mcp dashboard` | Start local Web Dashboard & HTTP API (`DASHBOARD_PORT`, default `3000`) |
-| `dont-leak-mcp setup-hooks [flags]` | Install hooks (`--target <agents\|auto\|all>`, `--global`, `--strict-prompt`, `--list`) |
+| `dont-leak-mcp setup-hooks [flags]` | Install hooks (`--target <agents\|git\|auto\|all>`, `--global`, `--strict-prompt`, `--list`) |
 | `dont-leak-mcp hook [--format <agent>]` | Evaluate agent hook JSON from `stdin` |
 | `dont-leak-mcp proxy [--port 8787]` | Start local LLM HTTP sanitizing proxy (`--host`, `--upstream`) |
 | `dont-leak-mcp vault [status\|init\|purge]` | Manage local encrypted token vault |
@@ -538,6 +539,7 @@ Override environment variables (optional): `DONT_LEAK_CONFIG`, `CONFIG_DIR`, `DA
 | `cline` | `.clinerules/hooks/UserPromptSubmit` & `PreToolUse` | `~/Documents/Cline/Rules/Hooks/UserPromptSubmit` & `PreToolUse` |
 | `copilot` | `.github/hooks/dont-leak.json` | `~/.copilot/hooks/dont-leak.json` |
 | `codex` | `.codex/hooks.json` | `~/.codex/hooks.json` |
+| `git` | `.git/hooks/pre-commit` | *(repository-scoped only)* |
 
 ### What Don't Leak does not do
 

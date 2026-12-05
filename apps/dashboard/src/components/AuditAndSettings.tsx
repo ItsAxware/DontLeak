@@ -327,12 +327,16 @@ export function McpAndAccountSection({
       {
         hooks: {
           UserPromptSubmit: [{ hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format codex", timeout: 15 }] }],
-          PreToolUse: [{ matcher: "Bash|Read|read_file", hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format codex", timeout: 15 }] }],
+          PreToolUse: [{ matcher: "Bash|Read|read_file|Grep", hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format codex", timeout: 15 }] }],
         },
       },
       null,
       2,
     ),
+    git:
+      lang === "id"
+        ? `# Pasang Git pre-commit guard di repositori ini\nnpx -y dont-leak-mcp setup-hooks --target git\n\n# Pindai perubahan staged atau seluruh folder secara manual\nnpx -y dont-leak-mcp scan --staged\nnpx -y dont-leak-mcp scan .`
+        : `# Install Git pre-commit guard in this repository\nnpx -y dont-leak-mcp setup-hooks --target git\n\n# Scan staged changes or any folder/document manually\nnpx -y dont-leak-mcp scan --staged\nnpx -y dont-leak-mcp scan .`,
     proxy:
       lang === "id"
         ? `# Jalankan proxy lokal di 127.0.0.1:8787\nnpx -y dont-leak-mcp proxy --port 8787\n\n# Arahkan klien SDK / aplikasi chat ke endpoint lokal:\nOPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1\nANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic`

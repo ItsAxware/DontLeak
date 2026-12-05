@@ -4,15 +4,24 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      create_github_release:
+        description: "Create a GitHub Release even if this ref is not a major/minor vX.Y.0 tag"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_major_or_minor: ${{ steps.meta.outputs.is_major_or_minor }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -25,46 +34,152 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r typecheck
       - run: pnpm -r build
-      - run: node apps/mcp-server/dist/server.js --version
+      - name: Verify built CLI and classify release tier
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          FORCE_REL: ${{ inputs.create_github_release }}
+        run: |
+          CLI_VER="$(node apps/mcp-server/dist/server.js --version)"
+          echo "Built CLI version: $CLI_VER"
+          TAG_NAME="$REF_NAME"
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$CLI_VER" >> "$GITHUB_OUTPUT"
+          if [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.0$ ]] || [[ "$FORCE_REL" == "true" ]]; then
+            echo "is_major_or_minor=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_major_or_minor=false" >> "$GITHUB_OUTPUT"
+          fi
 
   docker-ghcr:
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - name: Extract OCI metadata and semantic tags for GHCR
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/itsaxware/dontleak
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+      - name: Build and push container image to GHCR
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ./deployment/docker/Dockerfile
           push: true
-          tags: |
-            ghcr.io/itsaxware/dontleak:latest
-            ghcr.io/itsaxware/dontleak:${{ github.ref_name }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-  npm-publish:
-    needs: verify
+  github-release:
+    needs: [verify, docker-ghcr]
+    if: needs.verify.outputs.is_major_or_minor == 'true' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    if: ${{ env.NPM_TOKEN != '' }}
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
         with:
           version: 12
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          registry-url: "https://registry.npmjs.org"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r build
+      - name: Package npm tarball and SHA-256 checksums
+        id: pkg
+        working-directory: apps/mcp-server
+        run: |
+          TGZ="$(npm pack --silent | tail -n 1)"
+          sha256sum "$TGZ" > SHA256SUMS.txt
+          echo "tgz=apps/mcp-server/$TGZ" >> "$GITHUB_OUTPUT"
+      - name: Create GitHub Release for major/minor update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          VER: ${{ needs.verify.outputs.version }}
+          TGZ_PATH: ${{ steps.pkg.outputs.tgz }}
+        run: |
+          cat <<EOF > release-header.md
+          ### Quick Install & Upgrade (\`$TAG\`)
+
+          \`\`\`bash
+          # Interactive setup or upgrade existing hooks/cache
+          npx -y dont-leak-mcp@$VER setup
+          npx -y dont-leak-mcp@$VER update
+
+          # GitHub Container Registry (GHCR)
+          docker pull ghcr.io/itsaxware/dontleak:$VER
+          docker pull ghcr.io/itsaxware/dontleak:latest
+          \`\`\`
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TGZ_PATH" apps/mcp-server/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$TGZ_PATH" apps/mcp-server/SHA256SUMS.txt \
+              --title "Don't Leak $TAG" \
+              --notes-file release-header.md \
+              --generate-notes
+          fi
+
+  npm-publish:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check if NPM_TOKEN secret is configured
+        id: check_npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "NPM_TOKEN is not set in repository secrets; skipping automated npm publish."
+          fi
+      - uses: actions/checkout@v4
+        if: steps.check_npm.outputs.enabled == 'true'
+      - uses: pnpm/action-setup@v4
+        if: steps.check_npm.outputs.enabled == 'true'
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        if: steps.check_npm.outputs.enabled == 'true'
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+        if: steps.check_npm.outputs.enabled == 'true'
+      - run: pnpm -r build
+        if: steps.check_npm.outputs.enabled == 'true'
       - name: Publish dont-leak-mcp to npm
+        if: steps.check_npm.outputs.enabled == 'true'
         working-directory: apps/mcp-server
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

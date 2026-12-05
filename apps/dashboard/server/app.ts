@@ -364,9 +364,10 @@ export function createApp(opts: AppOptions) {
       .object({
         content: z.string().max(1_000_000),
         mode: z.enum(["sanitize", "scan"]).default("sanitize"),
+        format: z.enum(["auto", "text", "json", "yaml", "env", "csv"]).default("auto"),
       })
       .parse(await c.req.json());
-    return c.json(executeProtection(body.content, "dashboard", body.mode));
+    return c.json(executeProtection(body.content, "dashboard", body.mode, { format: body.format }));
   });
 
   // ---- Human-only Encrypted Token Vault endpoints (Masterplan 4.3) ----

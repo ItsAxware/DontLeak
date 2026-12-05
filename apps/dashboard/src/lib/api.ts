@@ -1,4 +1,4 @@
-export const APP_VERSION = "1.2.4";
+export const APP_VERSION = "1.3.0";
 
 export type Action = "warn" | "mask" | "redact" | "block";
 export type Category = "pii" | "secret" | "custom_regex" | "blocked_words";
@@ -113,9 +113,12 @@ export interface FindingItem {
   action: Action;
 }
 
+export type StructuredFormat = "auto" | "text" | "json" | "yaml" | "env" | "csv";
+
 export interface PlaygroundResult {
   status: "clean" | "sanitized" | "blocked" | "error";
   output?: string;
+  resolvedFormat?: Exclude<StructuredFormat, "auto">;
   findings: FindingItem[];
   summary: Record<string, number>;
   error?: string;

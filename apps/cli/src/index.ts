@@ -36,18 +36,22 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   SUPPORTED_HOOK_AGENTS,
+  SUPPORTED_INSTALL_TARGETS,
   buildHookSnippets,
   evaluateHookPayload,
   installAgentHooks,
   refreshInstalledHooks,
   resolveHookTargets,
   type HookAgentId,
+  type HookInstallTarget,
   type RefreshHooksResult,
 } from "./hooks.js";
 import { createProxyServer, handleProxyRequest, sanitizeLlmJsonBody } from "./proxy.js";
+import { runScan, type ScanFailMode } from "./scanner.js";
 
 export {
   SUPPORTED_HOOK_AGENTS,
+  SUPPORTED_INSTALL_TARGETS,
   buildHookSnippets,
   createProxyServer,
   evaluateHookPayload,
@@ -55,11 +59,13 @@ export {
   installAgentHooks,
   refreshInstalledHooks,
   resolveHookTargets,
+  runScan,
   sanitizeLlmJsonBody,
 };
 
 export const CLI_COMMANDS = new Set([
   "setup",
+  "scan",
   "update",
   "upgrade",
   "doctor",
@@ -346,13 +352,15 @@ Usage:
   dont-leak-mcp                     Start MCP Server over stdio
   dont-leak-mcp --allow-admin       Start MCP Server with rule/word/allowlist admin tools enabled
   dont-leak-mcp setup [--yes]       Run interactive setup wizard (or safe defaults with --yes)
+  dont-leak-mcp scan [path...] [--staged] [--json] [--fail-on <any|secret|block>]
+                                    Scan files, directories, documents (.pdf/.docx/.xlsx), or Git staged changes
   dont-leak-mcp update [--check] [--hooks-only]
                                     Upgrade package/npx cache and refresh all installed agent hooks/plugins
   dont-leak-mcp dashboard           Start local Web Dashboard & HTTP API
   dont-leak-mcp hook [--format <agent>] [--strict-prompt]
                                     Evaluate Agent lifecycle hook JSON from stdin
-  dont-leak-mcp setup-hooks [--target <agents|auto|all>] [--global] [--strict-prompt] [--list]
-                                    Install automatic hooks (antigravity, opencode, omp, claude, cursor, gemini, windsurf, cline, copilot, codex)
+  dont-leak-mcp setup-hooks [--target <agents|git|auto|all>] [--global] [--strict-prompt] [--list]
+                                    Install automatic hooks (10 AI agents + git pre-commit guard)
   dont-leak-mcp proxy [--port 8787] [--host 127.0.0.1] [--upstream <url>]
                                     Start local LLM HTTP sanitizing reverse proxy (/openai, /anthropic, /gemini)
   dont-leak-mcp vault [status|init|purge]
@@ -632,6 +640,62 @@ export async function runCli(argv: string[]): Promise<number> {
     return runSetup(cleanArgs.slice(1));
   }
 
+  if (cmd === "scan") {
+    const subArgs = cleanArgs.slice(1);
+    const staged = subArgs.includes("--staged");
+    const asJson = subArgs.includes("--json");
+    const noGitignore = subArgs.includes("--no-gitignore");
+    const fIdx = subArgs.indexOf("--fail-on");
+    const rawFail = fIdx >= 0 ? subArgs[fIdx + 1] : undefined;
+    const failOn: ScanFailMode =
+      rawFail === "block" || rawFail === "secret" || rawFail === "any" ? rawFail : "any";
+    const paths: string[] = [];
+    for (let i = 0; i < subArgs.length; i++) {
+      const a = subArgs[i]!;
+      if (a === "--staged" || a === "--json" || a === "--no-gitignore") continue;
+      if (a === "--fail-on") {
+        i += 1;
+        continue;
+      }
+      if (a.startsWith("-")) continue;
+      paths.push(a);
+    }
+
+    try {
+      const report = runScan({
+        paths,
+        staged,
+        failOn,
+        respectGitignore: !noGitignore,
+      });
+      if (asJson) {
+        process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+        return report.exitCode;
+      }
+      if (report.files.length === 0) {
+        console.log(
+          `ok: scanned ${report.scannedFiles} file(s)${staged ? " (staged)" : ""}; 0 sensitive findings`,
+        );
+        return 0;
+      }
+      for (const file of report.files) {
+        for (const f of file.findings) {
+          console.log(
+            `${file.relativePath}:${f.line}:${f.column}\t[${f.action}]\t${f.label} (${f.ruleId})`,
+          );
+        }
+      }
+      const logFn = report.ok ? console.log : console.error;
+      logFn(
+        `${report.ok ? "WARN" : "FAIL"}: ${report.totalFindings} finding(s) across ${report.flaggedFiles}/${report.scannedFiles} file(s)`,
+      );
+      return report.exitCode;
+    } catch (e) {
+      console.error(`FAIL: ${(e as Error).message}`);
+      return 1;
+    }
+  }
+
   if (cmd === "update" || cmd === "upgrade") {
     const res = await runUpdate(cleanArgs.slice(1));
     return res.exitCode;
@@ -727,6 +791,7 @@ export async function runCli(argv: string[]): Promise<number> {
       console.log("  cline        .clinerules/hooks/*                (global: ~/Documents/Cline/Rules/Hooks/*)");
       console.log("  copilot      .github/hooks/dont-leak.json       (global: ~/.copilot/hooks/dont-leak.json)");
       console.log("  codex        .codex/hooks.json                  (global: ~/.codex/hooks.json)");
+      console.log("  git          .git/hooks/pre-commit              (repository pre-commit secret/PII guard)");
       return 0;
     }
     const tIdx = cleanArgs.indexOf("--target");

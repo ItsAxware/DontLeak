@@ -6,6 +6,7 @@ import {
   apiFetch,
   type OverviewData,
   type PlaygroundResult,
+  type StructuredFormat,
 } from "../lib/api.js";
 import { useI18n } from "../lib/i18n.js";
 import { Button, Label, Select, StatusTag, Textarea } from "./ui/primitives.js";
@@ -185,15 +186,44 @@ export function PlaygroundSection() {
   const { t } = useI18n();
   const [content, setContent] = React.useState("");
   const [mode, setMode] = React.useState<"sanitize" | "scan">("sanitize");
+  const [format, setFormat] = React.useState<StructuredFormat>("auto");
   const [result, setResult] = React.useState<PlaygroundResult | null>(null);
   const [running, setRunning] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [copied, setCopied] = React.useState(false);
 
   function fillSample() {
-    setContent(
-      `${t.playground.sampleHeader}\nEmail: user.test@company.id | Phone: +6281234567890\nNIK: 3171014507900003 | IBAN: DE89370400440532013000 | IPv6: 2001:db8::8a2e:370:7334\nDATABASE_URL=postgres://app:samplePass99@localhost:5432/main\nSTRIPE_KEY=sk_test_0000000000sample`,
-    );
+    if (format === "json") {
+      setContent(
+        JSON.stringify(
+          {
+            customer: { email: "user.test@company.id", nik: "3171014507900003", active: true },
+            credentials: {
+              client_secret: "sampleProdSecret991",
+              webhook_token: "9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3",
+            },
+          },
+          null,
+          2,
+        ),
+      );
+    } else if (format === "yaml") {
+      setContent(
+        `# Sample service config\nowner_email: user.test@company.id\niban: DE89370400440532013000\ncredentials:\n  client_secret: sampleProdSecret991\n  retries: 3\n`,
+      );
+    } else if (format === "env") {
+      setContent(
+        `PORT=3000\nADMIN_EMAIL="user.test@company.id"\nDATABASE_URL=postgres://app:samplePass99@localhost:5432/main\nWEBHOOK_SECRET=9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3\n`,
+      );
+    } else if (format === "csv") {
+      setContent(
+        `name,email,nik,webhook_token\nBudi,user.test@company.id,3171014507900003,9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3\n`,
+      );
+    } else {
+      setContent(
+        `${t.playground.sampleHeader}\nEmail: user.test@company.id | Phone: +6281234567890\nNIK: 3171014507900003 | IBAN: DE89370400440532013000 | IPv6: 2001:db8::8a2e:370:7334\nDATABASE_URL=postgres://app:samplePass99@localhost:5432/main\nSTRIPE_KEY=sk_test_0000000000sample`,
+      );
+    }
     setResult(null);
     setError(null);
   }
@@ -206,7 +236,7 @@ export function PlaygroundSection() {
     try {
       const res = await apiFetch<PlaygroundResult>("/api/playground", {
         method: "POST",
-        body: { content, mode },
+        body: { content, mode, format },
       });
       setResult(res);
     } catch (err) {
@@ -233,7 +263,24 @@ export function PlaygroundSection() {
           {t.playground.title}
         </h1>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="w-40">
+          <div className="w-36">
+            <Label htmlFor="pg-format" className="sr-only">
+              {t.playground.formatLabel}
+            </Label>
+            <Select
+              id="pg-format"
+              value={format}
+              onChange={(e) => setFormat(e.target.value as StructuredFormat)}
+            >
+              <option value="auto">{t.playground.formatAuto}</option>
+              <option value="text">{t.playground.formatText}</option>
+              <option value="json">{t.playground.formatJson}</option>
+              <option value="yaml">{t.playground.formatYaml}</option>
+              <option value="env">{t.playground.formatEnv}</option>
+              <option value="csv">{t.playground.formatCsv}</option>
+            </Select>
+          </div>
+          <div className="w-36">
             <Label htmlFor="pg-mode" className="sr-only">
               Mode
             </Label>

@@ -19,6 +19,7 @@ import {
   addWord,
   configPath,
   executeProtection,
+  extractReadableBuffer,
   getVaultStatus,
   isInternalProtectedPath,
   loadConfig,
@@ -67,40 +68,77 @@ function report(r: SanitizeResult, withOutput: boolean) {
   );
 }
 
+const formatEnum = z
+  .enum(["auto", "text", "json", "yaml", "env", "csv"])
+  .optional()
+  .describe("Optional structured format (preserves JSON/YAML/.env/CSV syntax when sanitizing)");
+
 /** Fresh engine per call; a broken config fails closed instead of silently disabling rules. */
-function run(content: string, sanitize: boolean) {
+function run(
+  content: string,
+  sanitize: boolean,
+  format?: "auto" | "text" | "json" | "yaml" | "env" | "csv",
+) {
   try {
-    const r = executeProtection(content, "mcp", sanitize ? "sanitize" : "scan");
-    return report(r, sanitize);
+    const r = executeProtection(content, "mcp", sanitize ? "sanitize" : "scan", { format });
+    return text(
+      {
+        status: r.status,
+        ...(r.resolvedFormat ? { format: r.resolvedFormat } : {}),
+        summary: r.summary,
+        findings: r.findings.map(({ ruleId, category, label, start, end, severity, action }) => ({
+          ruleId,
+          category,
+          label,
+          start,
+          end,
+          severity,
+          action,
+        })),
+        ...(r.error ? { error: r.error } : {}),
+        ...(sanitize && r.output !== undefined ? { output: r.output } : {}),
+      },
+      r.status === "error" || r.status === "blocked",
+    );
   } catch (e) {
     return text({ status: "error", error: (e as Error).message }, true);
   }
 }
 
-const input = { content: z.string().max(1_000_000).describe("Text to check") };
+const scanInput = { content: z.string().max(1_000_000).describe("Text to check") };
+const sanitizeInput = {
+  content: z.string().max(1_000_000).describe("Text or structured config to sanitize"),
+  format: formatEnum,
+};
 server.tool(
   "scan_content",
   "Detect PII, secrets, custom rules and blocked words without changing content. Returns positions only, never the values.",
-  input,
+  scanInput,
   async ({ content }) => run(content, false),
 );
 server.tool(
   "sanitize_content",
-  "Replace sensitive content with placeholders. Returns sanitized text, or status 'blocked'/'error' with no text when content must not be used.",
-  input,
-  async ({ content }) => run(content, true),
+  "Replace sensitive content with placeholders (preserving JSON, YAML, .env, or CSV syntax when format is set). Returns sanitized text, or status 'blocked'/'error' with no text when content must not be used.",
+  sanitizeInput,
+  async ({ content, format }) => run(content, true, format),
 );
-server.tool("redact_content", "Alias of sanitize_content.", input, async ({ content }) => run(content, true));
+server.tool(
+  "redact_content",
+  "Alias of sanitize_content.",
+  sanitizeInput,
+  async ({ content, format }) => run(content, true, format),
+);
 
 server.tool(
   "read_sanitized_file",
-  "Read a local text/config/log file and sanitize PII, secrets, custom rules, and blocked words locally BEFORE returning text to the model. Raw secrets never leave the local process.",
+  "Read a local text/config/log file (JSON, YAML, .env, CSV, source code) or document (.pdf, .docx, .xlsx) and sanitize PII, secrets, custom rules, and blocked words locally BEFORE returning text to the model.",
   {
-    path: z.string().min(1).max(1024).describe("Local file path to read safely"),
+    path: z.string().min(1).max(1024).describe("Local file or document path (.env, .json, .yaml, .csv, .pdf, .docx, .xlsx, etc.)"),
     start_line: z.number().int().min(1).optional().describe("Optional 1-based start line (inclusive)"),
     end_line: z.number().int().min(1).optional().describe("Optional 1-based end line (inclusive)"),
+    format: formatEnum,
   },
-  async ({ path: rawPath, start_line, end_line }) => {
+  async ({ path: rawPath, start_line, end_line, format }) => {
     try {
       const full = resolve(rawPath);
       if (isInternalProtectedPath(full)) {
@@ -113,25 +151,36 @@ server.tool(
         return text({ status: "error", error: "File not found or not a regular file." }, true);
       }
       const pol = resolvedPolicy();
-      const st = statSync(full);
-      if (st.size > pol.maxInputBytes) {
-        return text({ status: "error", error: `File size (${st.size}B) exceeds maxInputBytes (${pol.maxInputBytes}B).` }, true);
-      }
       const buf = readFileSync(full);
-      if (buf.includes(0)) {
-        return text({ status: "error", error: "Binary files are not supported by read_sanitized_file." }, true);
-      }
-      const allLines = buf.toString("utf8").split(/\r?\n/);
+      const readable = extractReadableBuffer(buf, full, pol.maxInputBytes);
+
+      const allLines = readable.text.split(/\r?\n/);
       const sLine = Math.max(1, start_line ?? 1);
       const eLine = Math.min(allLines.length, end_line ?? allLines.length);
+      const isPartialRange = start_line !== undefined || end_line !== undefined;
       const sliced = sLine <= eLine ? allLines.slice(sLine - 1, eLine).join("\n") : "";
 
-      const r = executeProtection(sliced, "mcp", "sanitize");
+      const effectiveFormat =
+        readable.isDocument
+          ? (format && format !== "auto" ? format : "text")
+          : isPartialRange && (!format || format === "auto")
+            ? "text"
+            : (format ?? "auto");
+
+      const r = executeProtection(sliced, "mcp", "sanitize", {
+        format: effectiveFormat,
+        filePath: readable.isDocument ? undefined : full,
+      });
       const blocked = r.status === "blocked" || r.status === "error";
       return text(
         {
           status: r.status,
           path: full,
+          ...(readable.documentFormat
+            ? { documentFormat: readable.documentFormat, units: readable.units }
+            : r.resolvedFormat
+              ? { format: r.resolvedFormat }
+              : {}),
           totalLines: allLines.length,
           startLine: sLine,
           endLine: eLine,

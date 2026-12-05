@@ -57,13 +57,13 @@ Verdict: BLOCKED (status: "blocked", summary: { BLOCKED_WORD: 1 })
 Output:  Withheld. Nothing is sent upstream.
 ```
 
-### 3. Reading `.env` safely via MCP (`read_sanitized_file`)
+### 3. Reading `.env`, structured configs, and documents safely (`read_sanitized_file`)
 
-Agent hooks block direct `cat .env` or `read_file(".env")` calls and instruct the agent to call `read_sanitized_file` instead, so the agent sees variable names without raw credentials:
+Agent hooks block direct `cat .env` or `read_file(".env")` calls and instruct the agent to call `read_sanitized_file` instead. It preserves valid syntax on `.json`, `.yaml`, `.env`, and `.csv` files, and extracts text locally from `.pdf`, `.docx`, and `.xlsx` documents before redacting:
 
 | **`.env` on disk** | **Returned to AI agent** |
 |:--|:--|
-| `PORT=3000`<br>`PUBLIC_APP_NAME="Billing Portal"`<br>`SUPABASE_SERVICE_ROLE_KEY=sbp_v1_8f9K2mPqR7xLw4nZt6vBc3dFgH1jKlMn` | `PORT=3000`<br>`PUBLIC_APP_NAME="Billing Portal"`<br>`SUPABASE_SERVICE_ROLE_KEY=<HIGH_ENTROPY_SECRET_001>` |
+| `PORT=3000`<br>`PUBLIC_APP_NAME="Billing Portal"`<br>`SUPABASE_SERVICE_ROLE_KEY=sbp_v1_8f9K2mPqR7xLw4nZt6vBc3dFgH1jKlMn` | `PORT=3000`<br>`PUBLIC_APP_NAME="Billing Portal"`<br>`SUPABASE_SERVICE_ROLE_KEY=<SECRET_HIGH_ENTROPY_SECRET>` |
 
 ### 4. Human-only reversible Token Vault (`<LABEL_VXXXXXX>`)
 
@@ -90,7 +90,8 @@ Pick the setup that matches how you run your AI tools. Every route shares the sa
 |---|---|---|
 | **[Interactive wizard](#the-setup-wizard-recommended)** | Configures detectors, country profiles, policy preset, Dashboard password, and project hooks | First-time setup on any machine |
 | **[Automatic agent hooks](#automatic-interception)** | Intercepts prompts and `.env`/secret tool calls automatically on every new session | OpenCode, OMP/Pi, Antigravity, Claude Code, Cursor, Gemini CLI, Windsurf, Cline, Copilot, Codex |
-| **[MCP Server](#mcp-server)** | Gives the AI client 9 local sanitization, inspection, and safe-file tools over `stdio` | Claude Desktop, Cursor, Antigravity, OpenCode, Windsurf, Cline |
+| **[CLI scanner and Git guard](#cli-scanner-and-git-pre-commit-guard)** | Scans folders, `.pdf`/`.docx`/`.xlsx` documents, and blocks leaked secrets on `git commit` | Local repo audits, CI checks, and Git pre-commit protection |
+| **[MCP Server](#mcp-server)** | Gives the AI client 11 local sanitization, inspection, and safe-file tools over `stdio` | Claude Desktop, Cursor, Antigravity, OpenCode, Windsurf, Cline |
 | **[Local HTTP proxy](#local-llm-http-proxy)** | Sanitizes OpenAI, Anthropic, and Gemini JSON request bodies in transit | Custom scripts, SDKs, or chat apps without hook support |
 
 ### The setup wizard (recommended)
@@ -204,6 +205,22 @@ npx -y dont-leak-mcp setup-hooks --target antigravity,claude,cursor,gemini,winds
 
 </details>
 
+### CLI scanner and Git pre-commit guard
+
+Scan any local file, directory, or document (`.pdf`, `.docx`, `.xlsx`), or install a repository `.git/hooks/pre-commit` guard so credentials and PII never enter Git history:
+
+```bash
+# Install automatic Git pre-commit guard in the current repository:
+npx -y dont-leak-mcp setup-hooks --target git
+
+# Scan staged changes, a project directory, or local documents manually:
+npx -y dont-leak-mcp scan --staged
+npx -y dont-leak-mcp scan ./src ./docs/report.docx
+npx -y dont-leak-mcp scan . --json
+```
+
+`scan` prints `file:line:column` and rule metadata only, never echoing raw secret values to terminal or CI logs.
+
 ### Local LLM HTTP proxy
 
 For SDKs, scripts, or desktop chat clients without hook support, route requests through the local sanitizing reverse proxy:
@@ -242,21 +259,23 @@ Country profiles (`id`, `us`, `eu`, `intl`) can be toggled independently in `con
 The local Web Dashboard (`npx -y dont-leak-mcp dashboard`) binds to `127.0.0.1`, supports **Bahasa Indonesia (`ID`)** and **English (`EN`)**, and protects state-changing endpoints with `scrypt` password hashing, `HttpOnly` session cookies, and CSRF tokens.
 
 <details>
-<summary><strong>Click to view all 9 MCP tools and access levels</strong></summary>
+<summary><strong>Click to view all 11 MCP tools and access levels</strong></summary>
 
 <br>
 
 | MCP Tool | Access | Purpose |
 |---|---|---|
-| `sanitize_text` | Default | Redacts, masks, or blocks sensitive spans according to active policy |
-| `inspect_text` | Default | Returns structured finding metadata (labels, offsets, severity) without modifying input |
-| `read_sanitized_file` | Default | Reads `.env`, logs, or configs locally and returns only sanitized text to the agent |
-| `test_regex` | Default | Tests a custom RE2 pattern against sample text safely |
-| `get_protection_status` | Default | Reports active policy, enabled detectors, country profiles, and scan counts |
-| `add_custom_rule` | `--allow-admin` | Adds or updates a validated RE2 custom rule (creates automatic config backup) |
-| `remove_custom_rule` | `--allow-admin` | Removes a custom regex rule by ID |
-| `add_blocked_word` | `--allow-admin` | Adds a blocked word or phrase |
-| `remove_blocked_word` | `--allow-admin` | Removes a blocked word or phrase |
+| `sanitize_content` | Default | Redacts, masks, or blocks sensitive spans (supports `format: "json" \| "yaml" \| "env" \| "csv"` to keep syntax valid) |
+| `redact_content` | Default | Alias of `sanitize_content` |
+| `scan_content` | Default | Returns structured finding metadata (labels, offsets, severity) without modifying input |
+| `read_sanitized_file` | Default | Reads `.env`, `.json`, `.yaml`, `.csv`, logs, or `.pdf`/`.docx`/`.xlsx` documents locally and returns sanitized text |
+| `list_detection_rules` | Default | Lists active custom rule IDs plus blocked-word and allowlist counts |
+| `list_policies` | Default | Reports active policy, enabled detectors, and country profiles |
+| `get_sanitization_report` | Default | Returns aggregate scan and label counts from local SQLite audit metadata |
+| `test_regex_rule` | Default | Tests a custom RE2 pattern against sample text safely |
+| `manage_detection_rules` | `--allow-admin` | Adds, updates, enables, disables, or removes a validated RE2 custom rule |
+| `manage_blocked_words` | `--allow-admin` | Adds or removes blocked words and phrases |
+| `manage_allowlist` | `--allow-admin` | Adds or removes allowlist exclusions |
 
 </details>
 
@@ -297,9 +316,14 @@ npx -y dont-leak-mcp update --check
 <br>
 
 ```bash
+# Option A: Pull prebuilt container directly from GitHub Container Registry (GHCR)
+docker pull ghcr.io/itsaxware/dontleak:latest
+docker run -d --name dont-leak -p 127.0.0.1:3000:3000 -v privacy-data:/data ghcr.io/itsaxware/dontleak:latest
+
+# Option B: Docker Compose from repository
 git clone https://github.com/ItsAxware/DontLeak.git
 cd DontLeak
-docker compose up -d --build
+docker compose up -d
 ```
 
 Prebuilt image: `ghcr.io/itsaxware/dontleak:latest`.
