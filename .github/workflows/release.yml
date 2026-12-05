@@ -75,8 +75,6 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
       - name: Build and push container image to GHCR
         uses: docker/build-push-action@v6
         with:
@@ -107,11 +105,11 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r build
-      - name: Package npm tarball and SHA-256 checksums
+      - name: Package clean tarball and SHA-256 checksums
         id: pkg
         working-directory: apps/mcp-server
         run: |
-          TGZ="$(npm pack --silent | tail -n 1)"
+          TGZ="$(pnpm pack | tail -n 1)"
           sha256sum "$TGZ" > SHA256SUMS.txt
           echo "tgz=apps/mcp-server/$TGZ" >> "$GITHUB_OUTPUT"
       - name: Create GitHub Release for major/minor update
@@ -121,19 +119,26 @@ jobs:
           VER: ${{ needs.verify.outputs.version }}
           TGZ_PATH: ${{ steps.pkg.outputs.tgz }}
         run: |
-          cat <<EOF > release-header.md
-          ### Quick Install & Upgrade (\`$TAG\`)
-
-          \`\`\`bash
-          # Interactive setup or upgrade existing hooks/cache
-          npx -y dont-leak-mcp@$VER setup
-          npx -y dont-leak-mcp@$VER update
-
-          # GitHub Container Registry (GHCR)
-          docker pull ghcr.io/itsaxware/dontleak:$VER
-          docker pull ghcr.io/itsaxware/dontleak:latest
-          \`\`\`
-          EOF
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG;
+            const ver = process.env.VER;
+            const md = [
+              `### Quick Install & Upgrade (\`${tag}\`)`,
+              "",
+              "```bash",
+              "# Interactive setup or upgrade existing agent hooks/cache",
+              `npx -y dont-leak-mcp@${ver} setup`,
+              `npx -y dont-leak-mcp@${ver} update`,
+              "",
+              "# GitHub Container Registry (GHCR)",
+              `docker pull ghcr.io/itsaxware/dontleak:${ver}`,
+              "docker pull ghcr.io/itsaxware/dontleak:latest",
+              "```",
+              ""
+            ].join("\n");
+            fs.writeFileSync("release-header.md", md, "utf8");
+          '
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$TGZ_PATH" apps/mcp-server/SHA256SUMS.txt --clobber
           else
@@ -178,9 +183,16 @@ jobs:
         if: steps.check_npm.outputs.enabled == 'true'
       - run: pnpm -r build
         if: steps.check_npm.outputs.enabled == 'true'
-      - name: Publish dont-leak-mcp to npm
+      - name: Pack and publish dont-leak-mcp to npm
         if: steps.check_npm.outputs.enabled == 'true'
         working-directory: apps/mcp-server
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: pnpm publish --access public --no-git-checks
+        run: |
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if npm view "dont-leak-mcp@$PKG_VER" version >/dev/null 2>&1; then
+            echo "dont-leak-mcp@$PKG_VER is already published on npm; skipping."
+            exit 0
+          fi
+          TGZ="$(pnpm pack | tail -n 1)"
+          npm publish "$TGZ" --access public

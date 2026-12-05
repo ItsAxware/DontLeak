@@ -11,9 +11,10 @@ COPY apps/dashboard/package.json apps/dashboard/tsconfig.json ./apps/dashboard/
 
 RUN pnpm install --frozen-lockfile
 
+COPY README.md LICENSE ./
 COPY packages ./packages
 COPY apps ./apps
-RUN pnpm -r build
+RUN pnpm -r build && pnpm --filter dont-leak-mcp --prod deploy /prod
 
 FROM node:22-bookworm-slim AS runner
 LABEL org.opencontainers.image.title="Don't Leak" \
@@ -29,16 +30,16 @@ ENV NODE_ENV=production \
     DASHBOARD_HOST=0.0.0.0 \
     DASHBOARD_PORT=3000
 
-RUN mkdir -p /data/config /data/backups && chown -R node:node /data /app
+COPY --from=builder --chown=node:node /prod ./
 
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
-COPY --from=builder --chown=node:node /app/package.json ./package.json
-COPY --from=builder --chown=node:node /app/apps/dashboard/package.json ./apps/dashboard/package.json
-COPY --from=builder --chown=node:node /app/apps/dashboard/node_modules ./apps/dashboard/node_modules
-COPY --from=builder --chown=node:node /app/apps/dashboard/dist ./apps/dashboard/dist
-COPY --from=builder --chown=node:node /app/apps/mcp-server/package.json ./apps/mcp-server/package.json
-COPY --from=builder --chown=node:node /app/apps/mcp-server/node_modules ./apps/mcp-server/node_modules
-COPY --from=builder --chown=node:node /app/apps/mcp-server/dist ./apps/mcp-server/dist
+RUN mkdir -p /data/config /data/backups apps/dashboard/dist apps/mcp-server/dist \
+ && chmod +x /app/dist/server.js /app/dist/dashboard.js \
+ && ln -s /app/dist/dashboard.js /app/apps/dashboard/dist/main.js \
+ && ln -s /app/dist/client /app/apps/dashboard/dist/client \
+ && ln -s /app/dist/server.js /app/apps/mcp-server/dist/server.js \
+ && ln -s /app/dist/server.js /usr/local/bin/dont-leak-mcp \
+ && ln -s /app/dist/dashboard.js /usr/local/bin/dont-leak-dashboard \
+ && chown -R node:node /data /app
 
 USER node
 EXPOSE 3000
@@ -46,4 +47,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.DASHBOARD_PORT||3000)+'/api/health',{headers:{host:'127.0.0.1:'+(process.env.DASHBOARD_PORT||3000)}}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-CMD ["node", "apps/dashboard/dist/main.js"]
+CMD ["node", "dist/dashboard.js"]
