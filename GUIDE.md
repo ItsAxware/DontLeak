@@ -51,7 +51,7 @@ Use this guide to pick an installation route, wire up automatic interception for
 One shared `@dont-leak/core` protection engine packaged with four interfaces:
 
 - **Core engine (`@dont-leak/core`):** Runs PII checksum validators, secret & contextual Shannon entropy detectors, linear-time `re2-wasm` custom rules, and NFKC-normalized blocked words. Resolves overlapping matches deterministically and validates sanitized output before returning it.
-- **MCP Server (`dont-leak-mcp`):** Exposes 11 local tools (`sanitize_content`, `redact_content`, `scan_content`, `read_sanitized_file` with JSON/YAML/.env/CSV structure preservation and `.pdf`/`.docx`/`.xlsx` extraction, `list_detection_rules`, `list_policies`, `get_sanitization_report`, `test_regex_rule`, plus 3 opt-in `--allow-admin` management tools) over `stdio`.
+- **MCP Server (`dont-leak-mcp`):** Exposes 11 local tools (`sanitize_content`, `redact_content`, `scan_content`, `read_sanitized_file` with JSON/JSONL/YAML/TOML/.env/CSV structure preservation and `.pdf`/`.docx`/`.xlsx`/`.pptx` extraction, `list_detection_rules`, `list_policies`, `get_sanitization_report`, `test_regex_rule`, plus 3 opt-in `--allow-admin` management tools) over `stdio`.
 - **Automatic Interception (`setup-hooks`, `scan`, & `proxy`):** Enforces protection on every new agent session and blocks accidental credential commits via `.git/hooks/pre-commit` without waiting for the AI to call an MCP tool.
 - **Bilingual Web Dashboard (`ID` / `EN`) & CLI:** Lets you test rules in the Playground, manage policies and snapshots, restore tokens from the Encrypted Token Vault, and view metadata-only SQLite WAL audit charts.
 
@@ -63,7 +63,7 @@ Model Context Protocol (MCP) tools are passive by design: an AI assistant only i
 
 Don't Leak solves this by combining **active interception** with **MCP**:
 1. **Lifecycle hooks / plugins** inspect user prompts, `@file` mentions, file attachments, and `read_file` / shell read calls before execution.
-2. When a local text file, config, or `.pdf`/`.docx`/`.xlsx` document contains PII or secrets, Don't Leak stages a structure-preserving sanitized copy inside `<workspace>/.dont-leak-cache/` (self-ignored by Git) and transparently redirects the agent (`overwrite` / `updatedInput` / plugin rewrite / auto-read directive) without asking the user first, or via **`read_sanitized_file`**.
+2. When a local text file, config, or `.pdf`/`.docx`/`.xlsx`/`.pptx` document contains PII or secrets, Don't Leak stages a structure-preserving sanitized copy inside `<workspace>/.dont-leak-cache/` (self-ignored by Git) and transparently redirects the agent (`overwrite` / `updatedInput` / plugin rewrite / auto-read directive) without asking the user first, or via **`read_sanitized_file`**.
 3. For custom SDKs or apps without hooks, the **local HTTP proxy** rewrites JSON request payloads in transit before forwarding to OpenAI, Anthropic, or Gemini.
 
 ### How the four layers fit together
@@ -490,7 +490,8 @@ npx -y dont-leak-mcp restore <snapshot-name-or-file.yaml>
 |---|---|
 | `dont-leak-mcp` | Start MCP Server over `stdio` (add `--allow-admin` for write tools) |
 | `dont-leak-mcp setup [--yes]` | Interactive setup wizard (or non-interactive safe defaults) |
-| `dont-leak-mcp scan [path...] [--staged] [--json]` | Scan files, folders, `.pdf`/`.docx`/`.xlsx` documents, or staged Git blobs (`--fail-on <any\|secret\|block>`) |
+| `dont-leak-mcp scan [path...] [--staged] [--diff <ref>] [--json]` | Scan files, folders, `.pdf`/`.docx`/`.xlsx`/`.pptx` documents, or staged/diff Git changes (`--fail-on <any\|secret\|block>`, respects `.dontleakignore` & `dont-leak-ignore-line`) |
+| `dont-leak-mcp sanitize <file> [-o <out>] [--format <fmt>]` | Extract and sanitize a local file or document directly to `stdout` or an output file |
 | `dont-leak-mcp update [--check] [--hooks-only]` | Upgrade package, clean stale `_npx` cache, refresh installed hooks |
 | `dont-leak-mcp dashboard` | Start local Web Dashboard & HTTP API (`DASHBOARD_PORT`, default `3000`) |
 | `dont-leak-mcp setup-hooks [flags]` | Install hooks (`--target <agents\|git\|auto\|all>`, `--global`, `--strict-prompt`, `--list`) |

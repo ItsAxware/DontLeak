@@ -2,7 +2,7 @@ import { Scalar, isMap, isPair, isScalar, isSeq, parseDocument } from "yaml";
 import type { Category, Finding, Policy, SanitizeResult } from "./types.js";
 import { summarize, type SanitizeCallOptions } from "./engine.js";
 
-export type StructuredFormat = "auto" | "text" | "json" | "yaml" | "env" | "csv";
+export type StructuredFormat = "auto" | "text" | "json" | "jsonl" | "yaml" | "toml" | "env" | "csv";
 
 export interface EngineLike {
   policy: Policy;
@@ -21,7 +21,9 @@ export function detectStructuredFormat(
       return "env";
     }
     if (base.endsWith(".json")) return "json";
+    if (base.endsWith(".jsonl") || base.endsWith(".ndjson")) return "jsonl";
     if (base.endsWith(".yaml") || base.endsWith(".yml")) return "yaml";
+    if (base.endsWith(".toml")) return "toml";
     if (base.endsWith(".csv") || base.endsWith(".tsv")) return "csv";
     if (base.endsWith(".env")) return "env";
   }
@@ -32,7 +34,21 @@ export function detectStructuredFormat(
       JSON.parse(trimmed);
       return "json";
     } catch {
-      /* treat as plain text when auto-sniffing without file extension */
+      const nonEmpty = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (
+        nonEmpty.length >= 2 &&
+        nonEmpty.every((l) => l.startsWith("{") && l.endsWith("}")) &&
+        nonEmpty.every((l) => {
+          try {
+            JSON.parse(l);
+            return true;
+          } catch {
+            return false;
+          }
+        })
+      ) {
+        return "jsonl";
+      }
     }
   }
   return "text";
@@ -378,6 +394,353 @@ function sanitizeCsvContent(
   return trailingNewline && !serialized.endsWith(eol) ? serialized + eol : serialized;
 }
 
+function sanitizeJsonlContent(
+  content: string,
+  requested: StructuredFormat,
+  engine: EngineLike,
+  col: Collector,
+  callOpts?: SanitizeCallOptions,
+): string {
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const lines = content.split(/\r?\n/);
+  const outLines: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    if (col.blocked || col.error) break;
+    const line = lines[i]!;
+    if (!line.trim()) {
+      outLines.push(line);
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(line);
+      const sanitizedNode = sanitizeJsonNode(parsed, undefined, engine, col, callOpts);
+      outLines.push(JSON.stringify(sanitizedNode));
+    } catch (e) {
+      if (requested === "auto") {
+        outLines.push(sanitizeFieldValue(engine, line, undefined, col, callOpts));
+      } else {
+        col.error = `Invalid JSONL at line ${i + 1}: ${(e as Error).message}`;
+        return content;
+      }
+    }
+  }
+  return outLines.join(eol);
+}
+
+function sanitizeTomlContent(
+  content: string,
+  engine: EngineLike,
+  col: Collector,
+  callOpts?: SanitizeCallOptions,
+): string {
+  let out = "";
+  let i = 0;
+  let currentKey: string | undefined;
+  let atLineStart = true;
+
+  while (i < content.length) {
+    if (col.blocked || col.error) return content;
+    const ch = content[i]!;
+
+    if (ch === "\n" || ch === "\r") {
+      out += ch;
+      i += 1;
+      atLineStart = true;
+      currentKey = undefined;
+      continue;
+    }
+
+    if (atLineStart) {
+      const lineRest = content.slice(i);
+      const wsMatch = /^[ \t]+/.exec(lineRest);
+      if (wsMatch) {
+        out += wsMatch[0];
+        i += wsMatch[0].length;
+      }
+      if (content[i] === "[") {
+        const closeIdx = content.indexOf("\n", i);
+        const end = closeIdx < 0 ? content.length : closeIdx;
+        out += content.slice(i, end);
+        i = end;
+        atLineStart = false;
+        continue;
+      }
+      const keyMatch = /^([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')(\s*=\s*)/.exec(content.slice(i));
+      if (keyMatch) {
+        currentKey = keyMatch[1]!.replace(/^["']|["']$/g, "");
+        out += keyMatch[0];
+        i += keyMatch[0].length;
+      }
+      atLineStart = false;
+      continue;
+    }
+
+    // Inline or full-line TOML comment
+    if (ch === "#") {
+      const nlIdx = content.indexOf("\n", i);
+      const end = nlIdx < 0 ? content.length : content[nlIdx - 1] === "\r" ? nlIdx - 1 : nlIdx;
+      const prefix = content.slice(i, i + 1);
+      const body = content.slice(i + 1, end);
+      out += prefix + sanitizeFieldValue(engine, body, undefined, col, callOpts);
+      i = end;
+      continue;
+    }
+
+    // Multiline basic string """..."""
+    if (content.startsWith('"""', i)) {
+      const closeIdx = content.indexOf('"""', i + 3);
+      if (closeIdx < 0) {
+        out += content.slice(i);
+        break;
+      }
+      const inner = content.slice(i + 3, closeIdx);
+      const clean = sanitizeFieldValue(engine, inner, currentKey, col, callOpts);
+      out += `"""${clean}"""`;
+      i = closeIdx + 3;
+      continue;
+    }
+
+    // Multiline literal string '''...'''
+    if (content.startsWith("'''", i)) {
+      const closeIdx = content.indexOf("'''", i + 3);
+      if (closeIdx < 0) {
+        out += content.slice(i);
+        break;
+      }
+      const inner = content.slice(i + 3, closeIdx);
+      const clean = sanitizeFieldValue(engine, inner, currentKey, col, callOpts);
+      out += `'''${clean}'''`;
+      i = closeIdx + 3;
+      continue;
+    }
+
+    // Basic double-quoted string "..."
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < content.length) {
+        if (content[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (content[j] === '"' || content[j] === "\n") break;
+        j += 1;
+      }
+      if (content[j] === '"') {
+        const rawLiteral = content.slice(i, j + 1);
+        let decoded = rawLiteral.slice(1, -1);
+        try {
+          decoded = JSON.parse(rawLiteral) as string;
+        } catch {
+          /* keep raw slice if custom TOML escape */
+        }
+        const clean = sanitizeFieldValue(engine, decoded, currentKey, col, callOpts);
+        out += JSON.stringify(clean);
+        i = j + 1;
+        continue;
+      }
+    }
+
+    // Literal single-quoted string '...'
+    if (ch === "'") {
+      const closeIdx = content.indexOf("'", i + 1);
+      const nlIdx = content.indexOf("\n", i + 1);
+      if (closeIdx > i && (nlIdx < 0 || closeIdx < nlIdx)) {
+        const inner = content.slice(i + 1, closeIdx);
+        const clean = sanitizeFieldValue(engine, inner, currentKey, col, callOpts);
+        out += clean.includes("'") ? JSON.stringify(clean) : `'${clean}'`;
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+
+    // Track inline table key assignments: { api_key = "..." }
+    if (ch === "," || ch === "{") {
+      out += ch;
+      i += 1;
+      const inlineKey = /^(\s*)([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')(\s*=\s*)/.exec(content.slice(i));
+      if (inlineKey) {
+        currentKey = inlineKey[2]!.replace(/^["']|["']$/g, "");
+        out += inlineKey[0];
+        i += inlineKey[0].length;
+      }
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+interface PositionedCell {
+  value: string;
+  valueOffset: number;
+}
+
+function parseCsvRecordsWithOffsets(content: string, delimiter: string): PositionedCell[][] {
+  const rows: PositionedCell[][] = [];
+  let row: PositionedCell[] = [];
+  let field = "";
+  let inQuotes = false;
+  let cellOffset = 0;
+
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (content[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"' && field.length === 0) {
+      inQuotes = true;
+      cellOffset = i + 1;
+    } else if (ch === delimiter) {
+      row.push({ value: field, valueOffset: cellOffset });
+      field = "";
+      cellOffset = i + 1;
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && content[i + 1] === "\n") i += 1;
+      row.push({ value: field, valueOffset: cellOffset });
+      rows.push(row);
+      row = [];
+      field = "";
+      cellOffset = i + 1;
+    } else {
+      if (field.length === 0) cellOffset = i;
+      field += ch;
+    }
+  }
+
+  if (inQuotes || field.length > 0 || row.length > 0) {
+    row.push({ value: field, valueOffset: cellOffset });
+    rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * Scans content with full structured awareness (including CSV header-contextual secrets and array items
+ * under secret keys in JSON/JSONL/YAML/TOML) while returning exact character offsets in NFC-normalized text.
+ */
+export function scanStructuredContent(
+  engine: EngineLike,
+  content: string,
+  opts: { format?: StructuredFormat; filePath?: string } = {},
+): SanitizeResult & { resolvedFormat: Exclude<StructuredFormat, "auto"> } {
+  const nfc = content.normalize("NFC");
+  const base = engine.scan(nfc);
+  const resolvedFormat =
+    (opts.format ?? "auto") === "auto"
+      ? detectStructuredFormat(nfc, opts.filePath)
+      : (opts.format as Exclude<StructuredFormat, "auto">);
+
+  if (base.status === "error" || resolvedFormat === "text" || resolvedFormat === "env") {
+    return { ...base, resolvedFormat };
+  }
+
+  const merged = [...base.findings];
+  const overlaps = (start: number, end: number) =>
+    merged.some((f) => Math.max(f.start, start) < Math.min(f.end, end));
+
+  if (resolvedFormat === "csv") {
+    const delimiter = detectCsvDelimiter(nfc, opts.filePath);
+    const rows = parseCsvRecordsWithOffsets(nfc, delimiter);
+    const headerLooksNamed =
+      rows.length > 1 &&
+      rows[0]!.every((c) => /^[A-Za-z_][A-Za-z0-9_ .-]{0,63}$/.test(c.value.trim()));
+    if (headerLooksNamed) {
+      const headers = rows[0]!.map((h) => h.value.trim().replace(/\s+/g, "_"));
+      for (let r = 1; r < rows.length; r++) {
+        const cur = rows[r]!;
+        for (let cIdx = 0; cIdx < cur.length; cIdx++) {
+          const cell = cur[cIdx]!;
+          const keyHint = headers[cIdx];
+          if (
+            !keyHint ||
+            !cell.value ||
+            /\s/.test(cell.value) ||
+            cell.value.length < 6 ||
+            cell.value.length > 512
+          ) {
+            continue;
+          }
+          const prefix = `${keyHint}=`;
+          const probe = engine.scan(prefix + cell.value);
+          for (const pf of probe.findings) {
+            if (pf.end <= prefix.length) continue;
+            const start = cell.valueOffset + Math.max(0, pf.start - prefix.length);
+            const end = cell.valueOffset + Math.max(0, pf.end - prefix.length);
+            if (!overlaps(start, end)) {
+              merged.push({ ...pf, start, end });
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // Catch contextual values inside arrays (e.g. "signing_keys": ["9fK3..."]) that raw regex misses
+    const capturedValues: Array<{ value: string; finding: Finding }> = [];
+    const probeRes = sanitizeStructuredContent(engine, nfc, {
+      format: resolvedFormat,
+      filePath: opts.filePath,
+      callOpts: {
+        onRedacted: (entries) => {
+          for (const e of entries) {
+            capturedValues.push({
+              value: e.value,
+              finding: {
+                ruleId: e.category === "secret" ? "secret.entropy" : "structured.contextual",
+                category: e.category,
+                label: e.label,
+                start: 0,
+                end: e.value.length,
+                severity: "high",
+                confidence: 0.9,
+                action: engine.policy.actions[e.category],
+              },
+            });
+          }
+        },
+      },
+    });
+    if (probeRes.findings.length > merged.length) {
+      let searchFrom = 0;
+      for (const item of capturedValues) {
+        const idx = nfc.indexOf(item.value, searchFrom);
+        if (idx >= 0) {
+          const end = idx + item.value.length;
+          searchFrom = end;
+          if (!overlaps(idx, end)) {
+            const matchingFinding =
+              probeRes.findings.find((f) => f.label === item.finding.label) ?? item.finding;
+            merged.push({ ...matchingFinding, start: idx, end });
+          }
+        }
+      }
+    }
+  }
+
+  merged.sort((a, b) => a.start - b.start || b.end - a.end);
+  const blocked = merged.some((f) => f.action === "block");
+  return {
+    status: blocked ? "blocked" : merged.length > 0 ? "sanitized" : "clean",
+    findings: merged,
+    summary: summarize(merged),
+    resolvedFormat,
+  };
+}
+
 export function sanitizeStructuredContent(
   engine: EngineLike,
   content: string,
@@ -444,6 +807,14 @@ export function sanitizeStructuredContent(
     };
   }
 
+  if (resolvedFormat === "jsonl") {
+    const outJsonl = sanitizeJsonlContent(content, requested, engine, col, opts.callOpts);
+    return {
+      ...finalizeStructured(engine, content, outJsonl, col, opts.callOpts),
+      resolvedFormat: "jsonl",
+    };
+  }
+
   if (resolvedFormat === "yaml") {
     const doc = parseDocument(content, { keepSourceTokens: false });
     if (doc.errors.length > 0) {
@@ -463,6 +834,14 @@ export function sanitizeStructuredContent(
     return {
       ...finalizeStructured(engine, content, outYaml, col, opts.callOpts),
       resolvedFormat: "yaml",
+    };
+  }
+
+  if (resolvedFormat === "toml") {
+    const outToml = sanitizeTomlContent(content, engine, col, opts.callOpts);
+    return {
+      ...finalizeStructured(engine, content, outToml, col, opts.callOpts),
+      resolvedFormat: "toml",
     };
   }
 

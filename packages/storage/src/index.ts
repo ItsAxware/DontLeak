@@ -462,7 +462,10 @@ export function executeProtection(
   const engine = createEngine(engineOpts);
 
   if (mode === "scan") {
-    const r = engine.scan(content);
+    const r =
+      (opts.format && opts.format !== "text") || opts.filePath
+        ? engine.scanStructured(content, opts.format ?? "auto", { filePath: opts.filePath })
+        : engine.scan(content);
     if (shouldAudit) audit(source, r);
     return r;
   }
@@ -514,11 +517,12 @@ export function executeProtection(
 export interface ReadableFileContent {
   text: string;
   isDocument: boolean;
-  documentFormat?: "pdf" | "docx" | "xlsx";
+  documentFormat?: "pdf" | "docx" | "xlsx" | "pptx";
   units?: number;
+  warning?: string;
 }
 
-/** Reads a text file or extracts text from a local .pdf / .docx / .xlsx buffer safely in-process. */
+/** Reads a text file or extracts text from a local .pdf / .docx / .xlsx / .pptx buffer safely in-process. */
 export function extractReadableBuffer(
   buf: Buffer,
   filePath: string,
@@ -540,6 +544,7 @@ export function extractReadableBuffer(
       isDocument: true,
       documentFormat: extracted.format,
       units: extracted.units,
+      ...(extracted.warning ? { warning: extracted.warning } : {}),
     };
   }
 
@@ -547,7 +552,7 @@ export function extractReadableBuffer(
     throw new Error(`File size (${buf.length}B) exceeds maxInputBytes (${maxBytes}B).`);
   }
   if (buf.includes(0)) {
-    throw new Error("Binary files are not supported (supported documents: .pdf, .docx, .xlsx).");
+    throw new Error("Binary files are not supported (supported documents: .pdf, .docx, .xlsx, .pptx).");
   }
   return { text: buf.toString("utf8"), isDocument: false };
 }

@@ -1,4 +1,8 @@
-import { sanitizeStructuredContent, type StructuredFormat } from "./structured.js";
+import {
+  sanitizeStructuredContent,
+  scanStructuredContent,
+  type StructuredFormat,
+} from "./structured.js";
 import { NON_SECRET_KEY_PREFIX, PII_RULES, SECRET_RULES } from "./rules.js";
 import {
   ALL_COUNTRY_PROFILES,
@@ -350,5 +354,16 @@ export function createEngine(opts: EngineOptions = {}) {
     );
   }
 
-  return { policy, scan, sanitize, sanitizeStructured, rules };
+  function scanStructured(
+    input: string,
+    format: StructuredFormat = "auto",
+    opts?: { filePath?: string },
+  ) {
+    return scanStructuredContent({ policy, scan, sanitize }, input, {
+      format,
+      filePath: opts?.filePath,
+    });
+  }
+
+  return { policy, scan, sanitize, sanitizeStructured, scanStructured, rules };
 }

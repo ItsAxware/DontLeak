@@ -1,4 +1,4 @@
-export const APP_VERSION = "1.3.1";
+export const APP_VERSION = "1.3.2";
 
 export type Action = "warn" | "mask" | "redact" | "block";
 export type Category = "pii" | "secret" | "custom_regex" | "blocked_words";
@@ -113,12 +113,17 @@ export interface FindingItem {
   action: Action;
 }
 
-export type StructuredFormat = "auto" | "text" | "json" | "yaml" | "env" | "csv";
+export type StructuredFormat = "auto" | "text" | "json" | "jsonl" | "yaml" | "toml" | "env" | "csv";
 
 export interface PlaygroundResult {
   status: "clean" | "sanitized" | "blocked" | "error";
   output?: string;
   resolvedFormat?: Exclude<StructuredFormat, "auto">;
+  fileName?: string;
+  extractedText?: string;
+  documentFormat?: "pdf" | "docx" | "xlsx" | "pptx";
+  units?: number;
+  warning?: string;
   findings: FindingItem[];
   summary: Record<string, number>;
   error?: string;

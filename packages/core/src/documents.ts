@@ -1,11 +1,12 @@
 import { inflateRawSync, inflateSync } from "node:zlib";
 
-export type SupportedDocumentExt = ".pdf" | ".docx" | ".xlsx";
+export type SupportedDocumentExt = ".pdf" | ".docx" | ".xlsx" | ".pptx";
 
 export interface ExtractedDocument {
   text: string;
-  format: "pdf" | "docx" | "xlsx";
+  format: "pdf" | "docx" | "xlsx" | "pptx";
   units: number;
+  warning?: string;
 }
 
 export function detectDocumentExtension(filePath: string): SupportedDocumentExt | null {
@@ -13,6 +14,7 @@ export function detectDocumentExtension(filePath: string): SupportedDocumentExt 
   if (lower.endsWith(".pdf")) return ".pdf";
   if (lower.endsWith(".docx")) return ".docx";
   if (lower.endsWith(".xlsx")) return ".xlsx";
+  if (lower.endsWith(".pptx")) return ".pptx";
   return null;
 }
 
@@ -141,11 +143,21 @@ function extractDocx(buf: Buffer, maxUncompressedBytes: number): ExtractedDocume
       k === "word/document.xml" ||
       k === "word/footnotes.xml" ||
       k === "word/endnotes.xml" ||
+      k === "word/comments.xml" ||
+      k === "word/commentsExtended.xml" ||
       /^word\/footer\d*\.xml$/i.test(k),
   );
   orderedNames.sort((a, b) => {
     const rank = (n: string) =>
-      n.startsWith("word/header") ? 0 : n === "word/document.xml" ? 1 : n.startsWith("word/f") ? 2 : 3;
+      n.startsWith("word/header")
+        ? 0
+        : n === "word/document.xml"
+          ? 1
+          : n.startsWith("word/f") && !n.startsWith("word/footer")
+            ? 2
+            : n.startsWith("word/comments")
+              ? 3
+              : 4;
     return rank(a) - rank(b) || a.localeCompare(b);
   });
 
@@ -271,10 +283,73 @@ function extractXlsx(buf: Buffer, maxUncompressedBytes: number): ExtractedDocume
     }
   }
 
+  // 4. Hidden Excel cell comments & threaded review comments
+  const commentNames = [...entries.keys()]
+    .filter((k) => /^xl\/(?:comments\d*|threadedComments\/threadedComment\d*)\.xml$/i.test(k))
+    .sort();
+  const commentLines: string[] = [];
+  for (const cName of commentNames) {
+    const cXml = entries.get(cName)!.toString("utf8");
+    for (const tm of cXml.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)) {
+      const decoded = decodeXmlEntities(tm[1]!).trim();
+      if (decoded) commentLines.push(decoded);
+    }
+  }
+  if (commentLines.length > 0) {
+    outSections.push(`# Comments\n${commentLines.join("\n")}`);
+  }
+
   return {
     text: outSections.join("\n\n"),
     format: "xlsx",
     units: sheets.length,
+  };
+}
+
+function extractPptxParagraphs(xml: string): string {
+  const paras: string[] = [];
+  for (const pMatch of xml.matchAll(/<a:p\b[^>]*>([\s\S]*?)<\/a:p>/g)) {
+    const inner = pMatch[1]!.replace(/<a:br\b[^>]*\/>/g, "\n");
+    const runs: string[] = [];
+    for (const tMatch of inner.matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/g)) {
+      runs.push(decodeXmlEntities(tMatch[1]!));
+    }
+    const line = runs.join("").trim();
+    if (line) paras.push(line);
+  }
+  return paras.join("\n");
+}
+
+function extractPptx(buf: Buffer, maxUncompressedBytes: number): ExtractedDocument {
+  const entries = readZipEntries(buf, maxUncompressedBytes);
+  const slideEntries = [...entries.keys()]
+    .map((k) => {
+      const m = /^ppt\/slides\/slide(\d+)\.xml$/i.exec(k);
+      return m ? { num: Number.parseInt(m[1]!, 10), path: k } : null;
+    })
+    .filter((x): x is { num: number; path: string } => x !== null)
+    .sort((a, b) => a.num - b.num);
+
+  if (slideEntries.length === 0) {
+    throw new Error("Invalid PPTX file (no slides found in ppt/slides/).");
+  }
+
+  const sections: string[] = [];
+  for (const slide of slideEntries) {
+    const slideText = extractPptxParagraphs(entries.get(slide.path)!.toString("utf8"));
+    const notesKey = `ppt/notesSlides/notesSlide${slide.num}.xml`;
+    const notesBuf = entries.get(notesKey);
+    const notesText = notesBuf ? extractPptxParagraphs(notesBuf.toString("utf8")) : "";
+    const combined = [slideText, notesText ? `[Notes]\n${notesText}` : ""].filter(Boolean).join("\n");
+    if (combined) {
+      sections.push(`# Slide ${slide.num}\n${combined}`);
+    }
+  }
+
+  return {
+    text: sections.join("\n\n"),
+    format: "pptx",
+    units: slideEntries.length,
   };
 }
 
@@ -573,7 +648,12 @@ function extractPdf(buf: Buffer, maxUncompressedBytes: number): ExtractedDocumen
 
   const fullText = chunks.join("\n\n").replace(/\u0000/g, "").trim();
   if (!fullText) {
-    throw new Error("PDF contains no extractable text layer (scanned image OCR is not enabled).");
+    return {
+      text: "",
+      format: "pdf",
+      units: pageCount,
+      warning: "PDF contains no extractable text layer (scanned image OCR is not enabled).",
+    };
   }
 
   return {
@@ -591,5 +671,6 @@ export function extractDocumentText(
   const maxUncompressed = Math.max(1_000_000, (opts.maxOutputBytes ?? 1_000_000) * 5);
   if (ext === ".docx") return extractDocx(buffer, maxUncompressed);
   if (ext === ".xlsx") return extractXlsx(buffer, maxUncompressed);
+  if (ext === ".pptx") return extractPptx(buffer, maxUncompressed);
   return extractPdf(buffer, maxUncompressed);
 }

@@ -14,6 +14,7 @@ import {
   detokenizeText,
   executeProtection,
   exportConfigYaml,
+  extractReadableBuffer,
   getVaultStatus,
   hasPassword,
   initVault,
@@ -359,15 +360,50 @@ export function createApp(opts: AppOptions) {
     return c.json(removeAllowlist(body.value, body.kind));
   });
 
+  const structuredFormatSchema = z
+    .enum(["auto", "text", "json", "jsonl", "yaml", "toml", "env", "csv"])
+    .default("auto");
+
   app.post("/api/playground", async (c) => {
     const body = z
       .object({
         content: z.string().max(1_000_000),
         mode: z.enum(["sanitize", "scan"]).default("sanitize"),
-        format: z.enum(["auto", "text", "json", "yaml", "env", "csv"]).default("auto"),
+        format: structuredFormatSchema,
       })
       .parse(await c.req.json());
     return c.json(executeProtection(body.content, "dashboard", body.mode, { format: body.format }));
+  });
+
+  app.post("/api/playground/file", async (c) => {
+    const body = z
+      .object({
+        fileName: z.string().min(1).max(255),
+        dataBase64: z.string().max(12_000_000),
+        mode: z.enum(["sanitize", "scan"]).default("sanitize"),
+        format: structuredFormatSchema,
+      })
+      .parse(await c.req.json());
+    const pol = resolvedPolicy();
+    const buf = Buffer.from(body.dataBase64, "base64");
+    const safeName = body.fileName.replace(/[\\/]/g, "_");
+    const readable = extractReadableBuffer(buf, safeName, pol.maxInputBytes);
+    const effectiveFormat = readable.isDocument
+      ? body.format !== "auto"
+        ? body.format
+        : "text"
+      : body.format;
+    const r = executeProtection(readable.text, "dashboard", body.mode, {
+      format: effectiveFormat,
+      filePath: readable.isDocument ? undefined : safeName,
+    });
+    return c.json({
+      ...r,
+      fileName: safeName,
+      extractedText: readable.text,
+      ...(readable.documentFormat ? { documentFormat: readable.documentFormat, units: readable.units } : {}),
+      ...(readable.warning ? { warning: readable.warning } : {}),
+    });
   });
 
   // ---- Human-only Encrypted Token Vault endpoints (Masterplan 4.3) ----

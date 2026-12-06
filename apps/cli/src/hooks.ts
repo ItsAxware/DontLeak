@@ -290,6 +290,18 @@ function inspectAndStageFile(rawPath: string, baseDir: string): FileInspection {
     return { state: "clean" };
   }
 
+  if (readable.warning && !readable.text.trim()) {
+    const warnText = `[Don't Leak Warning: ${readable.warning}]\n`;
+    const shadowPath = stageShadowCopy(full, warnText, baseDir, { isDocument: true });
+    return {
+      state: "staged",
+      originalPath: full,
+      shadowPath,
+      sanitizedText: warnText,
+      summary: { UNREADABLE_PDF_TEXT_LAYER: 1 },
+    };
+  }
+
   const r = executeProtection(readable.text, "hook", "sanitize", {
     format: readable.isDocument ? "text" : "auto",
     filePath: readable.isDocument ? undefined : full,

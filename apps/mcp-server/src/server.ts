@@ -69,15 +69,15 @@ function report(r: SanitizeResult, withOutput: boolean) {
 }
 
 const formatEnum = z
-  .enum(["auto", "text", "json", "yaml", "env", "csv"])
+  .enum(["auto", "text", "json", "jsonl", "yaml", "toml", "env", "csv"])
   .optional()
-  .describe("Optional structured format (preserves JSON/YAML/.env/CSV syntax when sanitizing)");
+  .describe("Optional structured format (preserves JSON/JSONL/YAML/TOML/.env/CSV syntax when sanitizing)");
 
 /** Fresh engine per call; a broken config fails closed instead of silently disabling rules. */
 function run(
   content: string,
   sanitize: boolean,
-  format?: "auto" | "text" | "json" | "yaml" | "env" | "csv",
+  format?: "auto" | "text" | "json" | "jsonl" | "yaml" | "toml" | "env" | "csv",
 ) {
   try {
     const r = executeProtection(content, "mcp", sanitize ? "sanitize" : "scan", { format });
@@ -131,9 +131,9 @@ server.tool(
 
 server.tool(
   "read_sanitized_file",
-  "Read a local text/config/log file (JSON, YAML, .env, CSV, source code) or document (.pdf, .docx, .xlsx) and sanitize PII, secrets, custom rules, and blocked words locally BEFORE returning text to the model.",
+  "Read a local text/config/log file (JSON, JSONL, YAML, TOML, .env, CSV, source code) or document (.pdf, .docx, .xlsx, .pptx) and sanitize PII, secrets, custom rules, and blocked words locally BEFORE returning text to the model.",
   {
-    path: z.string().min(1).max(1024).describe("Local file or document path (.env, .json, .yaml, .csv, .pdf, .docx, .xlsx, etc.)"),
+    path: z.string().min(1).max(1024).describe("Local file or document path (.env, .json, .jsonl, .yaml, .toml, .csv, .pdf, .docx, .xlsx, .pptx, etc.)"),
     start_line: z.number().int().min(1).optional().describe("Optional 1-based start line (inclusive)"),
     end_line: z.number().int().min(1).optional().describe("Optional 1-based end line (inclusive)"),
     format: formatEnum,
@@ -181,6 +181,7 @@ server.tool(
             : r.resolvedFormat
               ? { format: r.resolvedFormat }
               : {}),
+          ...(readable.warning ? { warning: readable.warning } : {}),
           totalLines: allLines.length,
           startLine: sLine,
           endLine: eLine,

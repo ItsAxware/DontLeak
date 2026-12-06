@@ -104,19 +104,20 @@ export interface ScanLocationFinding {
 export interface ScannedFileReport {
   path: string;
   relativePath: string;
-  documentFormat?: "pdf" | "docx" | "xlsx";
+  documentFormat?: "pdf" | "docx" | "xlsx" | "pptx";
   findings: ScanLocationFinding[];
 }
 
 export interface ScanSummaryReport {
   ok: boolean;
   exitCode: number;
-  mode: "paths" | "staged";
+  mode: "paths" | "staged" | "diff";
   failOn: ScanFailMode;
   scannedFiles: number;
   flaggedFiles: number;
   totalFindings: number;
   summary: Record<string, number>;
+  warnings: string[];
   files: ScannedFileReport[];
 }
 
@@ -214,6 +215,108 @@ function getGitRepoRoot(cwd: string): string | null {
   return resolve(r.stdout.trim());
 }
 
+function listDiffGitFiles(repoRoot: string, diffRef: string): Array<{ fullPath: string; relPosix: string }> {
+  const cleanRef = diffRef.trim();
+  if (!cleanRef || cleanRef.startsWith("-")) {
+    throw new Error(`Invalid --diff reference: "${diffRef}"`);
+  }
+  const r = spawnSync(
+    "git",
+    ["-C", repoRoot, "diff", "--name-only", "--diff-filter=ACMR", "-z", cleanRef, "--"],
+    { encoding: "buffer", maxBuffer: 16 * 1024 * 1024, timeout: 10000 },
+  );
+  if (r.status !== 0) {
+    throw new Error(`git diff failed for "${cleanRef}": ${(r.stderr?.toString("utf8") ?? "").trim()}`);
+  }
+  if (!r.stdout) return [];
+  return r.stdout
+    .toString("utf8")
+    .split("\0")
+    .filter(Boolean)
+    .map((relPosix) => ({
+      relPosix,
+      fullPath: resolve(repoRoot, relPosix),
+    }));
+}
+
+function globToRegExp(pattern: string): { re: RegExp; dirOnly: boolean; hasSlash: boolean } {
+  let p = pattern.trim().replace(/\\/g, "/");
+  const dirOnly = p.endsWith("/");
+  if (dirOnly) p = p.replace(/\/+$/, "");
+  p = p.replace(/^\/+/, "");
+  const hasSlash = p.includes("/");
+  let regexStr = "^";
+  for (let i = 0; i < p.length; i++) {
+    const ch = p[i]!;
+    if (ch === "*" && p[i + 1] === "*") {
+      if (p[i + 2] === "/") {
+        regexStr += "(?:.*/)?";
+        i += 2;
+      } else {
+        regexStr += ".*";
+        i += 1;
+      }
+    } else if (ch === "*") {
+      regexStr += "[^/]*";
+    } else if (ch === "?") {
+      regexStr += "[^/]";
+    } else if ("+.^$|()[]{}".includes(ch)) {
+      regexStr += "\\" + ch;
+    } else {
+      regexStr += ch;
+    }
+  }
+  regexStr += dirOnly ? "(?:/.*)?$" : "$";
+  return { re: new RegExp(regexStr, "i"), dirOnly, hasSlash };
+}
+
+function loadDontLeakIgnore(roots: string[]): (relPosix: string) => boolean {
+  const rules: Array<{ re: RegExp; dirOnly: boolean; hasSlash: boolean }> = [];
+  const seenFiles = new Set<string>();
+  for (const r of roots) {
+    if (!r) continue;
+    const f = join(r, ".dontleakignore");
+    if (seenFiles.has(f) || !existsSync(f)) continue;
+    seenFiles.add(f);
+    try {
+      const lines = readFileSync(f, "utf8").split(/\r?\n/);
+      for (const raw of lines) {
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        rules.push(globToRegExp(trimmed));
+      }
+    } catch {
+      /* ignore unreadable .dontleakignore */
+    }
+  }
+  if (rules.length === 0) return () => false;
+  return (relPosix: string) => {
+    const clean = relPosix.replace(/\\/g, "/").replace(/^\.\//, "");
+    const base = basename(clean);
+    const segments = clean.split("/");
+    for (const rule of rules) {
+      if (rule.hasSlash) {
+        if (rule.re.test(clean)) return true;
+      } else if (rule.dirOnly) {
+        if (segments.some((seg) => rule.re.test(seg))) return true;
+      } else if (rule.re.test(base) || rule.re.test(clean)) {
+        return true;
+      }
+    }
+    return false;
+  };
+}
+
+const INLINE_IGNORE_LINE_RE = /dont-leak(?::\s*|-)?ignore-line\b/i;
+const INLINE_IGNORE_NEXT_RE = /dont-leak(?::\s*|-)?ignore-next-line\b/i;
+
+function isSuppressedByInlineComment(lines: string[], oneBasedLine: number): boolean {
+  const cur = lines[oneBasedLine - 1] ?? "";
+  if (INLINE_IGNORE_LINE_RE.test(cur)) return true;
+  if (oneBasedLine >= 2 && INLINE_IGNORE_NEXT_RE.test(lines[oneBasedLine - 2] ?? "")) return true;
+  return false;
+}
+
 function listStagedGitFiles(repoRoot: string): Array<{ fullPath: string; relPosix: string }> {
   const r = spawnSync(
     "git",
@@ -259,12 +362,15 @@ export function runScan(opts: {
   paths?: string[];
   cwd?: string;
   staged?: boolean;
+  diffRef?: string;
   failOn?: ScanFailMode;
   respectGitignore?: boolean;
 } = {}): ScanSummaryReport {
   const baseCwd = resolve(opts.cwd ?? process.cwd());
   const failOn: ScanFailMode = opts.failOn ?? "any";
   const respectGitignore = opts.respectGitignore !== false;
+  const repoRoot = getGitRepoRoot(baseCwd);
+  const isIgnoredByRuleFile = loadDontLeakIgnore([repoRoot ?? "", baseCwd]);
 
   const cfg = loadConfig();
   const pol = resolvedPolicy(cfg);
@@ -272,19 +378,61 @@ export function runScan(opts: {
 
   const allFindings: Finding[] = [];
   const fileReports: ScannedFileReport[] = [];
+  const warnings: string[] = [];
   let scannedFiles = 0;
 
-  if (opts.staged) {
-    const repoRoot = getGitRepoRoot(baseCwd);
+  const scanExtractedContent = (
+    readable: ReturnType<typeof extractReadableBuffer>,
+    fullPath: string,
+    relPosix: string,
+  ): ScanLocationFinding[] => {
+    if (readable.warning) {
+      warnings.push(`${relPosix}: ${readable.warning}`);
+      if (!readable.text.trim()) return [];
+    }
+    const res = engine.scanStructured(readable.text, readable.isDocument ? "text" : "auto", {
+      filePath: readable.isDocument ? undefined : fullPath,
+    });
+    if (res.status === "error") {
+      throw new Error(`Scan engine error on ${relPosix}: ${res.error}`);
+    }
+    if (res.findings.length === 0) return [];
+    const nfc = readable.text.normalize("NFC");
+    const starts = buildLineStarts(nfc);
+    const lines = readable.isDocument ? [] : nfc.split(/\r?\n/);
+    const locs: ScanLocationFinding[] = [];
+    for (const f of res.findings) {
+      const loc = offsetToLineCol(starts, f.start);
+      if (!readable.isDocument && isSuppressedByInlineComment(lines, loc.line)) {
+        continue;
+      }
+      allFindings.push(f);
+      locs.push({
+        line: loc.line,
+        column: loc.column,
+        ruleId: f.ruleId,
+        category: f.category,
+        label: f.label,
+        severity: f.severity,
+        action: f.action,
+      });
+    }
+    return locs;
+  };
+
+  if (opts.staged || opts.diffRef) {
     if (!repoRoot) {
       throw new Error(`Not inside a Git repository: ${baseCwd}`);
     }
-    const stagedList = listStagedGitFiles(repoRoot);
-    for (const item of stagedList) {
-      if (isInternalProtectedPath(item.fullPath)) continue;
+    const gitItems = opts.staged
+      ? listStagedGitFiles(repoRoot)
+      : listDiffGitFiles(repoRoot, opts.diffRef!);
+
+    for (const item of gitItems) {
+      if (isInternalProtectedPath(item.fullPath) || isIgnoredByRuleFile(item.relPosix)) continue;
       const fileFindings: ScanLocationFinding[] = [];
 
-      // Block staging raw .env, .pem, .key, id_rsa, etc. directly into Git history.
+      // Block staging/committing raw .env, .pem, .key, id_rsa, etc. directly into Git history.
       if (isSensitiveSecretFilePath(item.relPosix)) {
         const sf: Finding = {
           ruleId: "git.sensitive_file",
@@ -309,7 +457,11 @@ export function runScan(opts: {
       }
 
       if (!shouldSkipAutoPath(item.fullPath)) {
-        const buf = readStagedGitBlob(repoRoot, item.relPosix, item.fullPath);
+        const buf = opts.staged
+          ? readStagedGitBlob(repoRoot, item.relPosix, item.fullPath)
+          : existsSync(item.fullPath)
+            ? readFileSync(item.fullPath)
+            : null;
         if (buf) {
           let readable: ReturnType<typeof extractReadableBuffer> | null = null;
           try {
@@ -319,26 +471,8 @@ export function runScan(opts: {
           }
           if (readable) {
             scannedFiles += 1;
-            const res = engine.scan(readable.text);
-            if (res.status === "error") {
-              throw new Error(`Scan engine error on ${item.relPosix}: ${res.error}`);
-            }
-            if (res.findings.length > 0) {
-              const starts = buildLineStarts(readable.text.normalize("NFC"));
-              for (const f of res.findings) {
-                allFindings.push(f);
-                const loc = offsetToLineCol(starts, f.start);
-                fileFindings.push({
-                  line: loc.line,
-                  column: loc.column,
-                  ruleId: f.ruleId,
-                  category: f.category,
-                  label: f.label,
-                  severity: f.severity,
-                  action: f.action,
-                });
-              }
-            }
+            const extractedFindings = scanExtractedContent(readable, item.fullPath, item.relPosix);
+            fileFindings.push(...extractedFindings);
             if (fileFindings.length > 0) {
               fileReports.push({
                 path: item.fullPath,
@@ -395,6 +529,10 @@ export function runScan(opts: {
         continue;
       }
 
+      const relRoot = repoRoot && item.path.startsWith(repoRoot) ? repoRoot : baseCwd;
+      const relCheck = relative(relRoot, item.path).replace(/\\/g, "/");
+      if (!item.explicit && isIgnoredByRuleFile(relCheck)) continue;
+
       let buf: Buffer;
       try {
         buf = readFileSync(item.path);
@@ -412,30 +550,14 @@ export function runScan(opts: {
       }
 
       scannedFiles += 1;
-      const res = engine.scan(readable.text);
-      if (res.status === "error") {
-        throw new Error(`Scan engine error on ${item.path}: ${res.error}`);
-      }
-      if (res.findings.length > 0) {
-        allFindings.push(...res.findings);
-        const starts = buildLineStarts(readable.text.normalize("NFC"));
-        const rel = relative(baseCwd, item.path).replace(/\\/g, "/") || basename(item.path);
+      const rel = relative(baseCwd, item.path).replace(/\\/g, "/") || basename(item.path);
+      const locs = scanExtractedContent(readable, item.path, rel);
+      if (locs.length > 0) {
         fileReports.push({
           path: item.path,
           relativePath: rel,
           ...(readable.documentFormat ? { documentFormat: readable.documentFormat } : {}),
-          findings: res.findings.map((f) => {
-            const loc = offsetToLineCol(starts, f.start);
-            return {
-              line: loc.line,
-              column: loc.column,
-              ruleId: f.ruleId,
-              category: f.category,
-              label: f.label,
-              severity: f.severity,
-              action: f.action,
-            };
-          }),
+          findings: locs,
         });
       }
     }
@@ -460,12 +582,13 @@ export function runScan(opts: {
   return {
     ok: !shouldFail,
     exitCode: shouldFail ? 1 : 0,
-    mode: opts.staged ? "staged" : "paths",
+    mode: opts.staged ? "staged" : opts.diffRef ? "diff" : "paths",
     failOn,
     scannedFiles,
     flaggedFiles: fileReports.length,
     totalFindings: allFindings.length,
     summary: aggSummary,
+    warnings,
     files: fileReports,
   };
 }

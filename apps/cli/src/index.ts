@@ -8,6 +8,7 @@ import {
   type Category,
   type Config,
   type CountryProfile,
+  type StructuredFormat,
 } from "@dont-leak/core";
 import {
   auditDbPath,
@@ -15,13 +16,17 @@ import {
   configPath,
   createBackup,
   detokenizeText,
+  executeProtection,
+  extractReadableBuffer,
   getVaultStatus,
   hasPassword,
   initVault,
+  isInternalProtectedPath,
   listBackups,
   loadConfig,
   overview,
   purgeVault,
+  resolvedPolicy,
   restoreBackup,
   restoreFromYaml,
   saveConfig,
@@ -29,7 +34,7 @@ import {
   updatePolicy,
 } from "@dont-leak/storage";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -66,6 +71,7 @@ export {
 export const CLI_COMMANDS = new Set([
   "setup",
   "scan",
+  "sanitize",
   "update",
   "upgrade",
   "doctor",
@@ -352,8 +358,10 @@ Usage:
   dont-leak-mcp                     Start MCP Server over stdio
   dont-leak-mcp --allow-admin       Start MCP Server with rule/word/allowlist admin tools enabled
   dont-leak-mcp setup [--yes]       Run interactive setup wizard (or safe defaults with --yes)
-  dont-leak-mcp scan [path...] [--staged] [--json] [--fail-on <any|secret|block>]
-                                    Scan files, directories, documents (.pdf/.docx/.xlsx), or Git staged changes
+  dont-leak-mcp scan [path...] [--staged] [--diff <ref>] [--json] [--fail-on <any|secret|block>]
+                                    Scan files, directories, documents (.pdf/.docx/.xlsx/.pptx), or Git staged/diff changes
+  dont-leak-mcp sanitize <file> [-o <out-file>] [--format <auto|text|json|jsonl|yaml|toml|env|csv>]
+                                    Extract & sanitize a local file or document to stdout or an output file
   dont-leak-mcp update [--check] [--hooks-only]
                                     Upgrade package/npx cache and refresh all installed agent hooks/plugins
   dont-leak-mcp dashboard           Start local Web Dashboard & HTTP API
@@ -649,11 +657,13 @@ export async function runCli(argv: string[]): Promise<number> {
     const rawFail = fIdx >= 0 ? subArgs[fIdx + 1] : undefined;
     const failOn: ScanFailMode =
       rawFail === "block" || rawFail === "secret" || rawFail === "any" ? rawFail : "any";
+    const diffIdx = subArgs.indexOf("--diff");
+    const diffRef = diffIdx >= 0 ? subArgs[diffIdx + 1] : undefined;
     const paths: string[] = [];
     for (let i = 0; i < subArgs.length; i++) {
       const a = subArgs[i]!;
       if (a === "--staged" || a === "--json" || a === "--no-gitignore") continue;
-      if (a === "--fail-on") {
+      if (a === "--fail-on" || a === "--diff") {
         i += 1;
         continue;
       }
@@ -665,6 +675,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const report = runScan({
         paths,
         staged,
+        diffRef,
         failOn,
         respectGitignore: !noGitignore,
       });
@@ -672,10 +683,12 @@ export async function runCli(argv: string[]): Promise<number> {
         process.stdout.write(JSON.stringify(report, null, 2) + "\n");
         return report.exitCode;
       }
+      for (const w of report.warnings) {
+        console.warn(`WARN: ${w}`);
+      }
       if (report.files.length === 0) {
-        console.log(
-          `ok: scanned ${report.scannedFiles} file(s)${staged ? " (staged)" : ""}; 0 sensitive findings`,
-        );
+        const modeTag = staged ? " (staged)" : diffRef ? ` (diff ${diffRef})` : "";
+        console.log(`ok: scanned ${report.scannedFiles} file(s)${modeTag}; 0 sensitive findings`);
         return 0;
       }
       for (const file of report.files) {
@@ -690,6 +703,85 @@ export async function runCli(argv: string[]): Promise<number> {
         `${report.ok ? "WARN" : "FAIL"}: ${report.totalFindings} finding(s) across ${report.flaggedFiles}/${report.scannedFiles} file(s)`,
       );
       return report.exitCode;
+    } catch (e) {
+      console.error(`FAIL: ${(e as Error).message}`);
+      return 1;
+    }
+  }
+
+  if (cmd === "sanitize") {
+    const subArgs = cleanArgs.slice(1);
+    let outPath: string | undefined;
+    let fmt: StructuredFormat = "auto";
+    let targetRaw: string | undefined;
+
+    for (let i = 0; i < subArgs.length; i++) {
+      const a = subArgs[i]!;
+      if (a === "-o" || a === "--out") {
+        outPath = subArgs[++i];
+      } else if (a === "--format") {
+        const candidate = subArgs[++i] as StructuredFormat | undefined;
+        if (
+          candidate &&
+          ["auto", "text", "json", "jsonl", "yaml", "toml", "env", "csv"].includes(candidate)
+        ) {
+          fmt = candidate;
+        } else {
+          console.error(`FAIL: invalid --format "${candidate ?? ""}"`);
+          return 1;
+        }
+      } else if (!a.startsWith("-") && !targetRaw) {
+        targetRaw = a;
+      }
+    }
+
+    if (!targetRaw) {
+      console.error(
+        "Usage: dont-leak-mcp sanitize <file> [-o <out-file>] [--format <auto|text|json|jsonl|yaml|toml|env|csv>]",
+      );
+      return 1;
+    }
+
+    try {
+      const fullIn = resolve(targetRaw);
+      if (isInternalProtectedPath(fullIn)) {
+        console.error("FAIL: Access to Don't Leak internal config, auth, and vault files is denied.");
+        return 1;
+      }
+      if (!existsSync(fullIn) || !statSync(fullIn).isFile()) {
+        console.error(`FAIL: File not found: ${targetRaw}`);
+        return 1;
+      }
+      const pol = resolvedPolicy();
+      const readable = extractReadableBuffer(readFileSync(fullIn), fullIn, pol.maxInputBytes);
+      if (readable.warning) {
+        console.error(`WARN: ${readable.warning}`);
+      }
+      const effectiveFmt = readable.isDocument ? (fmt !== "auto" ? fmt : "text") : fmt;
+      const r = executeProtection(readable.text, "cli", "sanitize", {
+        format: effectiveFmt,
+        filePath: readable.isDocument ? undefined : fullIn,
+      });
+      if (r.status === "blocked" || r.status === "error") {
+        console.error(`FAIL: ${r.error ?? `Blocked by policy [${Object.keys(r.summary).join(", ")}]`}`);
+        return 1;
+      }
+      const outText = r.output ?? readable.text;
+      if (outPath) {
+        const fullOut = resolve(outPath);
+        if (isInternalProtectedPath(fullOut)) {
+          console.error("FAIL: Writing over Don't Leak internal files is denied.");
+          return 1;
+        }
+        mkdirSync(dirname(fullOut), { recursive: true });
+        writeFileSync(fullOut, outText, "utf8");
+        console.error(
+          `ok: sanitized ${targetRaw} -> ${outPath} (${r.findings.length} finding(s), status: ${r.status})`,
+        );
+      } else {
+        process.stdout.write(outText + (outText.endsWith("\n") ? "" : "\n"));
+      }
+      return 0;
     } catch (e) {
       console.error(`FAIL: ${(e as Error).message}`);
       return 1;

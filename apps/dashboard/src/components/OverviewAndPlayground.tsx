@@ -1,4 +1,4 @@
-import { Check, Copy, RefreshCw } from "lucide-react";
+import { Check, Copy, RefreshCw, Upload } from "lucide-react";
 import * as React from "react";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import {
@@ -189,8 +189,11 @@ export function PlaygroundSection() {
   const [format, setFormat] = React.useState<StructuredFormat>("auto");
   const [result, setResult] = React.useState<PlaygroundResult | null>(null);
   const [running, setRunning] = React.useState(false);
+  const [uploading, setUploading] = React.useState(false);
+  const [loadedMeta, setLoadedMeta] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [copied, setCopied] = React.useState(false);
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   function fillSample() {
     if (format === "json") {
@@ -207,9 +210,17 @@ export function PlaygroundSection() {
           2,
         ),
       );
+    } else if (format === "jsonl") {
+      setContent(
+        `${JSON.stringify({ event: "login", email: "user.test@company.id", nik: "3171014507900003" })}\n${JSON.stringify({ event: "webhook", signing_key: "9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3" })}\n`,
+      );
     } else if (format === "yaml") {
       setContent(
         `# Sample service config\nowner_email: user.test@company.id\niban: DE89370400440532013000\ncredentials:\n  client_secret: sampleProdSecret991\n  retries: 3\n`,
+      );
+    } else if (format === "toml") {
+      setContent(
+        `# Sample service config\n[owner]\nemail = "user.test@company.id"\nnik = "3171014507900003"\n\n[auth]\nwebhook_token = "9fK3mPq8Rw2Lx7Nz4Vb6Cd1Fg5Hj0Kl3"\n`,
       );
     } else if (format === "env") {
       setContent(
@@ -224,8 +235,47 @@ export function PlaygroundSection() {
         `${t.playground.sampleHeader}\nEmail: user.test@company.id | Phone: +6281234567890\nNIK: 3171014507900003 | IBAN: DE89370400440532013000 | IPv6: 2001:db8::8a2e:370:7334\nDATABASE_URL=postgres://app:samplePass99@localhost:5432/main\nSTRIPE_KEY=sk_test_0000000000sample`,
       );
     }
+    setLoadedMeta(null);
     setResult(null);
     setError(null);
+  }
+
+  async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 8_000_000) {
+      setError(t.playground.fileTooLargeErr);
+      return;
+    }
+    setUploading(true);
+    setError(null);
+    setCopied(false);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = "";
+      const chunkSize = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+      }
+      const dataBase64 = btoa(binary);
+      const res = await apiFetch<PlaygroundResult>("/api/playground/file", {
+        method: "POST",
+        body: { fileName: file.name, dataBase64, mode, format },
+      });
+      if (typeof res.extractedText === "string") {
+        setContent(res.extractedText);
+      }
+      const detail = res.documentFormat
+        ? `${res.documentFormat.toUpperCase()}${res.units ? `, ${res.units}` : ""}`
+        : res.resolvedFormat;
+      setLoadedMeta(t.playground.fileLoadedBadge(res.fileName ?? file.name, detail));
+      setResult(res);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.shell.apiUnreachable);
+    } finally {
+      setUploading(false);
+    }
   }
 
   async function handleRun(e: React.FormEvent) {
@@ -275,7 +325,9 @@ export function PlaygroundSection() {
               <option value="auto">{t.playground.formatAuto}</option>
               <option value="text">{t.playground.formatText}</option>
               <option value="json">{t.playground.formatJson}</option>
+              <option value="jsonl">{t.playground.formatJsonl}</option>
               <option value="yaml">{t.playground.formatYaml}</option>
+              <option value="toml">{t.playground.formatToml}</option>
               <option value="env">{t.playground.formatEnv}</option>
               <option value="csv">{t.playground.formatCsv}</option>
             </Select>
@@ -293,6 +345,23 @@ export function PlaygroundSection() {
               <option value="scan">{t.playground.modeScan}</option>
             </Select>
           </div>
+          <input
+            ref={fileInputRef}
+            id="pg-file-upload"
+            type="file"
+            accept=".txt,.csv,.tsv,.json,.jsonl,.ndjson,.yaml,.yml,.toml,.env,.log,.md,.pdf,.docx,.xlsx,.pptx"
+            onChange={handleFileSelect}
+            className="sr-only"
+          />
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={uploading || running}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Upload aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <span>{uploading ? t.playground.uploadingFile : t.playground.uploadFile}</span>
+          </Button>
           <Button variant="secondary" size="sm" onClick={fillSample}>
             {t.playground.loadSample}
           </Button>
@@ -304,8 +373,17 @@ export function PlaygroundSection() {
           onSubmit={handleRun}
           className="min-w-0 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4"
         >
-          <div>
-            <Label htmlFor="pg-input">{t.playground.inputLabel}</Label>
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="pg-input" className="mb-0">
+                {t.playground.inputLabel}
+              </Label>
+              {loadedMeta && (
+                <span className="max-w-full truncate rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono-tech text-xs text-[var(--ink-muted)]">
+                  {loadedMeta}
+                </span>
+              )}
+            </div>
             <Textarea
               id="pg-input"
               className="font-mono-tech text-xs sm:text-sm min-h-60"
@@ -329,6 +407,7 @@ export function PlaygroundSection() {
                   variant="ghost"
                   onClick={() => {
                     setContent("");
+                    setLoadedMeta(null);
                     setResult(null);
                     setError(null);
                   }}
@@ -369,6 +448,15 @@ export function PlaygroundSection() {
 
           {result && (
             <div className="space-y-4">
+              {result.warning && (
+                <div
+                  role="status"
+                  className="rounded-[6px] border border-[var(--accent-amber)] bg-[#261e12] p-3 text-sm text-[var(--accent-amber)]"
+                >
+                  {result.warning}
+                </div>
+              )}
+
               {result.status === "blocked" && (
                 <div
                   role="alert"
