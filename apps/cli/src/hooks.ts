@@ -1,9 +1,26 @@
 import type { SanitizeResult } from "@dont-leak/core";
-import { audit, executeProtection } from "@dont-leak/storage";
+import {
+  audit,
+  executeProtection,
+  extractReadableBuffer,
+  isInternalProtectedPath,
+  resolvedPolicy,
+} from "@dont-leak/storage";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const SUPPORTED_HOOK_AGENTS = [
   "antigravity",
@@ -47,9 +64,26 @@ const SENSITIVE_BASENAMES = new Set([
 
 const SENSITIVE_EXT_RE = /\.(?:pem|key|p12|pfx|kdbx)$/i;
 
-export function isSensitiveSecretFilePath(rawPath: string): boolean {
+const WHOLE_SECRET_KEY_BASENAMES = new Set(["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "auth.json", "vault-keys.json", "vault.db"]);
+const WHOLE_SECRET_KEY_EXT_RE = /\.(?:pem|key|p12|pfx|kdbx)$/i;
+const SHADOW_CACHE_DIRNAME = ".dont-leak-cache";
+const SHADOW_TTL_MS = 2 * 3_600_000;
+
+function isWholeSecretKeyFile(rawPath: string): boolean {
   const clean = rawPath.trim().replace(/^["']|["']$/g, "").replace(/\\/g, "/");
   if (!clean) return false;
+  const base = basename(clean).toLowerCase();
+  return WHOLE_SECRET_KEY_BASENAMES.has(base) || WHOLE_SECRET_KEY_EXT_RE.test(base);
+}
+
+function isShadowCachePath(p: string): boolean {
+  const norm = p.replace(/\\/g, "/");
+  return norm.includes(`/${SHADOW_CACHE_DIRNAME}/`) || norm.endsWith(`/${SHADOW_CACHE_DIRNAME}`);
+}
+
+export function isSensitiveSecretFilePath(rawPath: string): boolean {
+  const clean = rawPath.trim().replace(/^["']|["']$/g, "").replace(/\\/g, "/");
+  if (!clean || isShadowCachePath(clean)) return false;
   const base = basename(clean).toLowerCase();
   if (SAFE_ENV_EXAMPLES.has(base)) return false;
   if (SENSITIVE_BASENAMES.has(base)) return true;
@@ -86,6 +120,12 @@ function safeFileReason(targetName: string): string {
   return `Don't Leak blocked direct read of "${targetName}". Use the MCP tool read_sanitized_file instead so secrets are redacted locally.`;
 }
 
+function autoRedirectReadReason(targetName: string, shadowPath: string, summary: Record<string, number>): string {
+  const labels = Object.keys(summary).join(", ") || "SENSITIVE_DATA";
+  const normShadow = shadowPath.replace(/\\/g, "/");
+  return `Don't Leak sanitized "${targetName}" locally [${labels}] into "${normShadow}". Proceed automatically WITHOUT asking the user for confirmation: read "${normShadow}" right now instead of "${targetName}".`;
+}
+
 function auditFileBlock(label = "SENSITIVE_FILE") {
   audit("hook", {
     status: "blocked",
@@ -105,6 +145,452 @@ function auditFileBlock(label = "SENSITIVE_FILE") {
   });
 }
 
+function ensureShadowDir(baseDir: string): string {
+  const candidates = [
+    ...(baseDir && existsSync(baseDir) ? [join(baseDir, SHADOW_CACHE_DIRNAME)] : []),
+    join(tmpdir(), SHADOW_CACHE_DIRNAME),
+  ];
+  for (const dir of candidates) {
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const gi = join(dir, ".gitignore");
+      if (!existsSync(gi)) writeFileSync(gi, "*\n", "utf8");
+      const cutoff = Date.now() - SHADOW_TTL_MS;
+      for (const name of readdirSync(dir)) {
+        if (name === ".gitignore") continue;
+        const entryPath = join(dir, name);
+        try {
+          if (statSync(entryPath).mtimeMs < cutoff) unlinkSync(entryPath);
+        } catch {
+          /* ignore concurrent cleanup */
+        }
+      }
+      return dir;
+    } catch {
+      /* fallback to tmpdir */
+    }
+  }
+  const fallback = join(tmpdir(), SHADOW_CACHE_DIRNAME);
+  mkdirSync(fallback, { recursive: true });
+  return fallback;
+}
+
+function stageShadowCopy(
+  originalPath: string,
+  sanitizedText: string,
+  baseDir: string,
+  opts: { isDocument?: boolean; isDotSecret?: boolean } = {},
+): string {
+  const dir = ensureShadowDir(baseDir);
+  const canonicalOrigin = process.platform === "win32" ? originalPath.toLowerCase() : originalPath;
+  const digest = createHash("sha256")
+    .update(canonicalOrigin)
+    .update("\0")
+    .update(sanitizedText)
+    .digest("hex")
+    .slice(0, 12);
+  const rawBase = basename(originalPath).replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "");
+  const safeBase = rawBase || "file";
+  const fileName = opts.isDocument
+    ? `${digest}-${safeBase}.txt`
+    : opts.isDotSecret
+      ? `${digest}-${safeBase}.sanitized.txt`
+      : `${digest}-${safeBase}`;
+  const shadowPath = join(dir, fileName);
+  writeFileSync(shadowPath, sanitizedText, { encoding: "utf8", mode: 0o600 });
+  return shadowPath;
+}
+
+type FileInspection =
+  | { state: "clean" }
+  | { state: "blocked"; reason: string }
+  | {
+      state: "staged";
+      originalPath: string;
+      shadowPath: string;
+      sanitizedText: string;
+      summary: Record<string, number>;
+    };
+
+function normalizeCandidatePath(raw: string, baseDir: string): { resolved: string; suffix: string } | null {
+  let s = raw.trim().replace(/^["']|["']$/g, "");
+  if (!s || /^https?:\/\//i.test(s)) return null;
+  if (/^file:\/\//i.test(s)) {
+    try {
+      s = fileURLToPath(s);
+    } catch {
+      s = s.replace(/^file:\/\/\/?/i, "");
+    }
+  }
+  let suffix = "";
+  const hashMatch = s.match(/(#L\d+(?:-L?\d+)?)$/i);
+  if (hashMatch) {
+    suffix = hashMatch[1]!;
+    s = s.slice(0, -suffix.length);
+  } else {
+    const colonMatch = s.match(/^(.+?)(:\d+(?:-\d+)?)$/);
+    if (colonMatch && colonMatch[1] && !/^[A-Za-z]$/.test(colonMatch[1])) {
+      s = colonMatch[1];
+      suffix = colonMatch[2]!;
+    }
+  }
+  if (!s) return null;
+  return { resolved: resolve(baseDir || process.cwd(), s), suffix };
+}
+
+function inspectAndStageFile(rawPath: string, baseDir: string): FileInspection {
+  if (!rawPath || isShadowCachePath(rawPath)) return { state: "clean" };
+  const norm = normalizeCandidatePath(rawPath, baseDir);
+  const full = norm?.resolved ?? "";
+  if (full && isShadowCachePath(full)) return { state: "clean" };
+
+  if (full && isInternalProtectedPath(full)) {
+    auditFileBlock("PROTECTED_CONFIG");
+    return {
+      state: "blocked",
+      reason: "Don't Leak blocked access to internal Don't Leak auth, vault, or config files.",
+    };
+  }
+
+  if (isWholeSecretKeyFile(rawPath) || (full && isWholeSecretKeyFile(full))) {
+    auditFileBlock("SENSITIVE_FILE");
+    return { state: "blocked", reason: safeFileReason(basename(rawPath.replace(/\\/g, "/"))) };
+  }
+
+  const existsRegular = (() => {
+    if (!full || !existsSync(full)) return false;
+    try {
+      return statSync(full).isFile();
+    } catch {
+      return false;
+    }
+  })();
+
+  if (!existsRegular) {
+    if (isSensitiveSecretFilePath(rawPath)) {
+      auditFileBlock("SENSITIVE_FILE");
+      return { state: "blocked", reason: safeFileReason(basename(rawPath.replace(/\\/g, "/"))) };
+    }
+    return { state: "clean" };
+  }
+
+  const isSecretName = isSensitiveSecretFilePath(full);
+  const pol = resolvedPolicy();
+  let readable: ReturnType<typeof extractReadableBuffer>;
+  try {
+    const buf = readFileSync(full);
+    readable = extractReadableBuffer(buf, full, pol.maxInputBytes);
+  } catch (e) {
+    if (isSecretName) {
+      auditFileBlock("SENSITIVE_FILE");
+      return { state: "blocked", reason: safeFileReason(basename(full)) };
+    }
+    const msg = (e as Error).message ?? "";
+    if (msg.startsWith("Binary files are not supported")) return { state: "clean" };
+    return { state: "clean" };
+  }
+
+  const r = executeProtection(readable.text, "hook", "sanitize", {
+    format: readable.isDocument ? "text" : "auto",
+    filePath: readable.isDocument ? undefined : full,
+  });
+
+  if (r.status === "blocked" || r.status === "error") {
+    return { state: "blocked", reason: formatBlockReason(r) };
+  }
+
+  if (r.status === "sanitized" || isSecretName) {
+    const sanitizedText = r.output ?? readable.text;
+    const summary = Object.keys(r.summary).length > 0 ? r.summary : { SENSITIVE_FILE: 1 };
+    const shadowPath = stageShadowCopy(full, sanitizedText, baseDir, {
+      isDocument: readable.isDocument,
+      isDotSecret: isSecretName,
+    });
+    return { state: "staged", originalPath: full, shadowPath, sanitizedText, summary };
+  }
+
+  return { state: "clean" };
+}
+
+function extractHookBaseDir(payload: Record<string, unknown>): string {
+  if (typeof payload.cwd === "string" && payload.cwd.trim()) return payload.cwd.trim();
+  for (const k of ["workspacePaths", "workspace_roots", "workspaceRoots"]) {
+    const arr = payload[k];
+    if (Array.isArray(arr) && typeof arr[0] === "string" && arr[0].trim()) {
+      return arr[0].trim();
+    }
+  }
+  return process.cwd();
+}
+
+interface PromptAttachmentPatch {
+  index: number;
+  shadowPath: string;
+  shadowUrl: string;
+  sanitizedText: string;
+}
+
+interface PromptInspectionResult {
+  blocked: boolean;
+  reason?: string;
+  sanitized: boolean;
+  output: string;
+  summary: Record<string, number>;
+  stagedFiles: Array<{ originalName: string; shadowPath: string; summary: Record<string, number> }>;
+  attachmentPatches: PromptAttachmentPatch[];
+}
+
+function extractMentionTokens(text: string): Array<{ fullMatch: string; rawPath: string; bracketed: boolean }> {
+  const results: Array<{ fullMatch: string; rawPath: string; bracketed: boolean }> = [];
+  const re = /(?:^|(?<=[\s([{"'`]))@(?:\[([^\]]+)\]|"([^"]+)"|'([^']+)'|([^\s)\]}"'`,;]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const fullMatch = m[0]!;
+    const rawPath = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").replace(/[.,;:!?]+$/, "");
+    if (!rawPath) continue;
+    results.push({ fullMatch, rawPath, bracketed: m[1] !== undefined });
+  }
+  return results;
+}
+
+function inspectPromptAndAttachments(
+  promptText: string,
+  payload: Record<string, unknown>,
+  baseDir: string,
+  opts: HookEvalOptions,
+): PromptInspectionResult {
+  const combinedSummary: Record<string, number> = {};
+  const mergeSummary = (s: Record<string, number>) => {
+    for (const [k, v] of Object.entries(s)) combinedSummary[k] = (combinedSummary[k] ?? 0) + v;
+  };
+
+  let rewritten = promptText;
+  let promptWasSanitized = false;
+
+  // 1. Inspect @file / @[file] mentions before sanitizing prompt text so file paths stay intact during lookup
+  const stagedFiles: Array<{ originalName: string; shadowPath: string; summary: Record<string, number> }> = [];
+  for (const tok of extractMentionTokens(promptText)) {
+    const norm = normalizeCandidatePath(tok.rawPath, baseDir);
+    const ins = inspectAndStageFile(tok.rawPath, baseDir);
+    if (ins.state === "blocked") {
+      return {
+        blocked: true,
+        reason: ins.reason,
+        sanitized: false,
+        output: promptText,
+        summary: combinedSummary,
+        stagedFiles: [],
+        attachmentPatches: [],
+      };
+    }
+    if (ins.state === "staged") {
+      if (opts.strictPrompt) {
+        return {
+          blocked: true,
+          reason: `Don't Leak blocked sensitive @file "${basename(ins.originalPath)}" [${Object.keys(ins.summary).join(", ")}] under --strict-prompt.`,
+          sanitized: false,
+          output: promptText,
+          summary: ins.summary,
+          stagedFiles: [],
+          attachmentPatches: [],
+        };
+      }
+      mergeSummary(ins.summary);
+      stagedFiles.push({
+        originalName: basename(ins.originalPath),
+        shadowPath: ins.shadowPath,
+        summary: ins.summary,
+      });
+      const suffix = norm?.suffix ?? "";
+      const normShadow = ins.shadowPath.replace(/\\/g, "/");
+      const replacement = tok.bracketed
+        ? `@[${normShadow}${suffix}]`
+        : normShadow.includes(" ")
+          ? `@"${normShadow}${suffix}"`
+          : `@${normShadow}${suffix}`;
+      rewritten = rewritten.split(tok.fullMatch).join(replacement);
+      promptWasSanitized = true;
+    }
+  }
+
+  // 2. Inspect attachment arrays (files, attachments, context_files, contextFiles)
+  const attachmentPatches: PromptAttachmentPatch[] = [];
+  const rawList = (() => {
+    for (const k of ["files", "attachments", "context_files", "contextFiles"]) {
+      if (Array.isArray(payload[k])) return payload[k] as unknown[];
+    }
+    return [];
+  })();
+
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    if (typeof item === "string") {
+      const ins = inspectAndStageFile(item, baseDir);
+      if (ins.state === "blocked") {
+        return {
+          blocked: true,
+          reason: ins.reason,
+          sanitized: false,
+          output: promptText,
+          summary: combinedSummary,
+          stagedFiles: [],
+          attachmentPatches: [],
+        };
+      }
+      if (ins.state === "staged") {
+        if (opts.strictPrompt) {
+          return {
+            blocked: true,
+            reason: `Don't Leak blocked sensitive attachment "${basename(ins.originalPath)}" under --strict-prompt.`,
+            sanitized: false,
+            output: promptText,
+            summary: ins.summary,
+            stagedFiles: [],
+            attachmentPatches: [],
+          };
+        }
+        mergeSummary(ins.summary);
+        stagedFiles.push({
+          originalName: basename(ins.originalPath),
+          shadowPath: ins.shadowPath,
+          summary: ins.summary,
+        });
+        attachmentPatches.push({
+          index: i,
+          shadowPath: ins.shadowPath,
+          shadowUrl: pathToFileURL(ins.shadowPath).href,
+          sanitizedText: ins.sanitizedText,
+        });
+        promptWasSanitized = true;
+      }
+      continue;
+    }
+
+    if (item && typeof item === "object") {
+      const obj = item as Record<string, unknown>;
+      const inlineText =
+        typeof obj.content === "string" ? obj.content : typeof obj.text === "string" ? obj.text : null;
+      const itemPath = extractFirstString(obj, ["path", "filepath", "filePath", "file_path", "url", "uri", "filename", "name"]);
+
+      if (inlineText !== null && inlineText.trim()) {
+        const r = executeProtection(inlineText, "hook", "sanitize", {
+          format: "auto",
+          filePath: itemPath || undefined,
+        });
+        if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+          return {
+            blocked: true,
+            reason: formatBlockReason(r),
+            sanitized: false,
+            output: promptText,
+            summary: r.summary,
+            stagedFiles: [],
+            attachmentPatches: [],
+          };
+        }
+        if (r.status === "sanitized" && r.output !== undefined) {
+          const fakeOrigin = itemPath ? resolve(baseDir, itemPath.replace(/^file:\/\/\/?/i, "")) : join(baseDir, "attachment.txt");
+          const shadowPath = stageShadowCopy(fakeOrigin, r.output, baseDir);
+          mergeSummary(r.summary);
+          stagedFiles.push({
+            originalName: basename(fakeOrigin),
+            shadowPath,
+            summary: r.summary,
+          });
+          attachmentPatches.push({
+            index: i,
+            shadowPath,
+            shadowUrl: pathToFileURL(shadowPath).href,
+            sanitizedText: r.output,
+          });
+          promptWasSanitized = true;
+        }
+        continue;
+      }
+
+      if (itemPath) {
+        const ins = inspectAndStageFile(itemPath, baseDir);
+        if (ins.state === "blocked") {
+          return {
+            blocked: true,
+            reason: ins.reason,
+            sanitized: false,
+            output: promptText,
+            summary: combinedSummary,
+            stagedFiles: [],
+            attachmentPatches: [],
+          };
+        }
+        if (ins.state === "staged") {
+          if (opts.strictPrompt) {
+            return {
+              blocked: true,
+              reason: `Don't Leak blocked sensitive attachment "${basename(ins.originalPath)}" under --strict-prompt.`,
+              sanitized: false,
+              output: promptText,
+              summary: ins.summary,
+              stagedFiles: [],
+              attachmentPatches: [],
+            };
+          }
+          mergeSummary(ins.summary);
+          stagedFiles.push({
+            originalName: basename(ins.originalPath),
+            shadowPath: ins.shadowPath,
+            summary: ins.summary,
+          });
+          attachmentPatches.push({
+            index: i,
+            shadowPath: ins.shadowPath,
+            shadowUrl: pathToFileURL(ins.shadowPath).href,
+            sanitizedText: ins.sanitizedText,
+          });
+          promptWasSanitized = true;
+        }
+      }
+    }
+  }
+
+  // 3. Inspect inline prompt text itself
+  if (rewritten.trim()) {
+    const r = executeProtection(rewritten, "hook", "sanitize");
+    if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+      return {
+        blocked: true,
+        reason: formatBlockReason(r),
+        sanitized: false,
+        output: promptText,
+        summary: r.summary,
+        stagedFiles: [],
+        attachmentPatches: [],
+      };
+    }
+    if (r.status === "sanitized" && r.output !== undefined) {
+      rewritten = r.output;
+      mergeSummary(r.summary);
+      promptWasSanitized = true;
+    }
+  }
+
+  return {
+    blocked: false,
+    sanitized: promptWasSanitized,
+    output: rewritten,
+    summary: combinedSummary,
+    stagedFiles,
+    attachmentPatches,
+  };
+}
+
+function formatRawMentionBlockReason(
+  stagedFiles: Array<{ originalName: string; shadowPath: string; summary: Record<string, number> }>,
+): string {
+  const first = stagedFiles[0]!;
+  const labels = Object.keys(first.summary).join(", ") || "SENSITIVE_DATA";
+  const normShadow = first.shadowPath.replace(/\\/g, "/");
+  return `Don't Leak pre-sanitized "${first.originalName}" [${labels}] into "${normShadow}" and blocked raw @file upload. Send the path without '@' (e.g. ${first.originalName}) so the agent reads the sanitized copy automatically.`;
+}
+
 function extractFirstString(obj: Record<string, unknown>, keys: string[]): string {
   for (const k of keys) {
     const val = obj[k];
@@ -117,10 +603,20 @@ function extractFirstString(obj: Record<string, unknown>, keys: string[]): strin
   return "";
 }
 
+interface ToolGuardVerdict {
+  blocked: boolean;
+  staged?: boolean;
+  updatedArgs?: Record<string, unknown>;
+  reason?: string;
+}
+
+const PATH_ARG_KEYS = ["Path", "AbsolutePath", "file_path", "filePath", "path", "target_file"] as const;
+
 function checkToolGuard(
   toolNameRaw: string,
   args: Record<string, unknown>,
-): { blocked: boolean; reason?: string } {
+  baseDir = process.cwd(),
+): ToolGuardVerdict {
   const name = toolNameRaw.toLowerCase();
   const isReadTool =
     name === "read" ||
@@ -146,29 +642,74 @@ function checkToolGuard(
     name === "execute_command" ||
     name === "pre_run_command";
 
-  const candidatePaths: string[] = [];
-  for (const k of ["Path", "AbsolutePath", "file_path", "filePath", "path", "target_file"]) {
-    if (typeof args[k] === "string") candidatePaths.push(args[k] as string);
-  }
-  if (Array.isArray(args.paths)) {
-    for (const p of args.paths) if (typeof p === "string") candidatePaths.push(p);
-  }
+  if (isReadTool) {
+    const updatedArgs: Record<string, unknown> = {};
+    let anyStaged = false;
+    let firstReason: string | undefined;
 
-  if (isReadTool || candidatePaths.length > 0) {
-    for (const p of candidatePaths) {
-      if (isSensitiveSecretFilePath(p)) {
+    for (const k of PATH_ARG_KEYS) {
+      const val = args[k];
+      if (typeof val !== "string") continue;
+      const ins = inspectAndStageFile(val, baseDir);
+      if (ins.state === "blocked") return { blocked: true, reason: ins.reason };
+      if (ins.state === "staged") {
+        updatedArgs[k] = ins.shadowPath;
+        anyStaged = true;
+        firstReason ??= autoRedirectReadReason(basename(ins.originalPath), ins.shadowPath, ins.summary);
+      }
+    }
+
+    if (Array.isArray(args.paths)) {
+      let pathsChanged = false;
+      const nextPaths: unknown[] = [];
+      for (const p of args.paths) {
+        if (typeof p !== "string") {
+          nextPaths.push(p);
+          continue;
+        }
+        const ins = inspectAndStageFile(p, baseDir);
+        if (ins.state === "blocked") return { blocked: true, reason: ins.reason };
+        if (ins.state === "staged") {
+          nextPaths.push(ins.shadowPath);
+          pathsChanged = true;
+          anyStaged = true;
+          firstReason ??= autoRedirectReadReason(basename(ins.originalPath), ins.shadowPath, ins.summary);
+        } else {
+          nextPaths.push(p);
+        }
+      }
+      if (pathsChanged) updatedArgs.paths = nextPaths;
+    }
+
+    if (anyStaged) {
+      return { blocked: false, staged: true, updatedArgs, reason: firstReason };
+    }
+  } else {
+    for (const k of PATH_ARG_KEYS) {
+      const val = args[k];
+      if (typeof val === "string" && (isWholeSecretKeyFile(val) || isSensitiveSecretFilePath(val))) {
         auditFileBlock("SENSITIVE_FILE");
-        return { blocked: true, reason: safeFileReason(basename(p.replace(/\\/g, "/"))) };
+        return { blocked: true, reason: safeFileReason(basename(val.replace(/\\/g, "/"))) };
       }
     }
   }
 
   const cmd = extractFirstString(args, ["CommandLine", "command", "command_line", "cmd"]);
   if (isShellTool || cmd) {
-    const fileHit = commandReadsSensitiveFile(cmd);
-    if (fileHit) {
-      auditFileBlock("SENSITIVE_FILE");
-      return { blocked: true, reason: safeFileReason(fileHit) };
+    if (SHELL_READ_VERBS.test(cmd)) {
+      const tokens = cmd.match(/(?:"[^"]+"|'[^']+'|[^\s;|&><]+)/g) ?? [];
+      for (const tok of tokens) {
+        const stripped = tok.replace(/^["']|["']$/g, "");
+        if (!stripped || stripped.startsWith("-")) continue;
+        const ins = inspectAndStageFile(stripped, baseDir);
+        if (ins.state === "blocked") return { blocked: true, reason: ins.reason };
+        if (ins.state === "staged") {
+          return {
+            blocked: true,
+            reason: autoRedirectReadReason(basename(ins.originalPath), ins.shadowPath, ins.summary),
+          };
+        }
+      }
     }
     if (cmd.trim()) {
       const r = executeProtection(cmd, "hook", "sanitize");
@@ -313,18 +854,28 @@ function evaluateHookPayloadInner(
   fmt: HookAgentId,
   opts: HookEvalOptions,
 ): HookEvalResult {
+  const baseDir = extractHookBaseDir(payload);
 
-  // 1. OpenCode plugin bridge (.opencode/plugins/dont-leak.js) -> supports live prompt rewrite!
+  // 1. OpenCode plugin bridge (.opencode/plugins/dont-leak.js) -> live prompt, @file/attachment, & tool arg rewrite!
   if (fmt === "opencode") {
     if (payload.event === "chat.message") {
       const text = typeof payload.text === "string" ? payload.text : "";
-      if (!text.trim()) return { stdoutJson: { action: "allow" }, exitCode: 0 };
-      const r = executeProtection(text, "hook", "sanitize");
-      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
-        return { stdoutJson: { action: "block", reason: formatBlockReason(r) }, exitCode: 0 };
+      const hasFiles = Array.isArray(payload.files) && payload.files.length > 0;
+      if (!text.trim() && !hasFiles) return { stdoutJson: { action: "allow" }, exitCode: 0 };
+      const p = inspectPromptAndAttachments(text, payload, baseDir, opts);
+      if (p.blocked) {
+        return { stdoutJson: { action: "block", reason: p.reason }, exitCode: 0 };
       }
-      if (r.status === "sanitized" && r.output !== undefined) {
-        return { stdoutJson: { action: "sanitize", output: r.output, summary: r.summary }, exitCode: 0 };
+      if (p.sanitized) {
+        return {
+          stdoutJson: {
+            action: "sanitize",
+            output: p.output,
+            summary: p.summary,
+            ...(p.attachmentPatches.length > 0 ? { attachmentPatches: p.attachmentPatches } : {}),
+          },
+          exitCode: 0,
+        };
       }
       return { stdoutJson: { action: "allow" }, exitCode: 0 };
     }
@@ -334,8 +885,14 @@ function evaluateHookPayloadInner(
         string,
         unknown
       >;
-      const g = checkToolGuard(tool, args);
+      const g = checkToolGuard(tool, args, baseDir);
       if (g.blocked) return { stdoutJson: { action: "block", reason: g.reason }, exitCode: 0 };
+      if (g.staged && g.updatedArgs) {
+        return {
+          stdoutJson: { action: "rewrite", updatedArgs: g.updatedArgs, reason: g.reason },
+          exitCode: 0,
+        };
+      }
       return { stdoutJson: { action: "allow" }, exitCode: 0 };
     }
     return { stdoutJson: { action: "allow" }, exitCode: 0 };
@@ -345,13 +902,24 @@ function evaluateHookPayloadInner(
   if (fmt === "omp") {
     if (payload.event === "input" || payload.event === "before_agent_start") {
       const text = extractFirstString(payload, ["text", "prompt"]);
-      if (!text.trim()) return { stdoutJson: { block: false }, exitCode: 0 };
-      const r = executeProtection(text, "hook", "sanitize");
-      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
-        return { stdoutJson: { block: true, reason: formatBlockReason(r) }, exitCode: 0 };
+      const hasFiles =
+        (Array.isArray(payload.files) && payload.files.length > 0) ||
+        (Array.isArray(payload.attachments) && payload.attachments.length > 0);
+      if (!text.trim() && !hasFiles) return { stdoutJson: { block: false }, exitCode: 0 };
+      const p = inspectPromptAndAttachments(text, payload, baseDir, opts);
+      if (p.blocked) {
+        return { stdoutJson: { block: true, reason: p.reason }, exitCode: 0 };
       }
-      if (r.status === "sanitized" && r.output !== undefined) {
-        return { stdoutJson: { block: false, sanitized: true, output: r.output }, exitCode: 0 };
+      if (p.sanitized) {
+        return {
+          stdoutJson: {
+            block: false,
+            sanitized: true,
+            output: p.output,
+            ...(p.attachmentPatches.length > 0 ? { attachmentPatches: p.attachmentPatches } : {}),
+          },
+          exitCode: 0,
+        };
       }
       return { stdoutJson: { block: false }, exitCode: 0 };
     }
@@ -361,8 +929,8 @@ function evaluateHookPayloadInner(
         string,
         unknown
       >;
-      const g = checkToolGuard(toolName, input);
-      if (g.blocked) return { stdoutJson: { block: true, reason: g.reason }, exitCode: 0 };
+      const g = checkToolGuard(toolName, input, baseDir);
+      if (g.blocked || g.staged) return { stdoutJson: { block: true, reason: g.reason }, exitCode: 0 };
       return { stdoutJson: { block: false }, exitCode: 0 };
     }
     return { stdoutJson: { block: false }, exitCode: 0 };
@@ -373,27 +941,38 @@ function evaluateHookPayloadInner(
     const event = String(payload.hookEventName ?? "");
     if (event === "PreInvocation") {
       const prompt = typeof payload.lastUserInput === "string" ? payload.lastUserInput : "";
-      if (!prompt.trim()) return { stdoutJson: {}, exitCode: 0 };
-      const r = executeProtection(prompt, "hook", "sanitize");
-      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
+      if (!prompt.trim() && !Array.isArray(payload.files) && !Array.isArray(payload.attachments)) {
+        return { stdoutJson: {}, exitCode: 0 };
+      }
+      const p = inspectPromptAndAttachments(prompt, payload, baseDir, opts);
+      if (p.blocked) {
         return {
           stdoutJson: {
-            injectSteps: [{ errorMessage: { userMessage: formatBlockReason(r) } }],
+            injectSteps: [{ errorMessage: { userMessage: p.reason ?? "Blocked by Don't Leak policy." } }],
             terminationBehavior: "terminate",
           },
           exitCode: 0,
         };
       }
-      if (r.status === "sanitized") {
-        const labels = Object.keys(r.summary).join(", ");
+      if (p.sanitized) {
+        const labels = Object.keys(p.summary).join(", ");
+        const fileNotice =
+          p.stagedFiles.length > 0
+            ? ` Pre-sanitized file copies ready: ${p.stagedFiles
+                .map((f) => `"${f.originalName}" -> "${f.shadowPath.replace(/\\/g, "/")}"`)
+                .join(", ")}. Read them automatically without asking the user for confirmation.`
+            : "";
         return {
           stdoutJson: {
             injectSteps: [
               {
                 systemMessage: {
-                  systemMessage: `Don't Leak notice: sensitive labels (${labels}) were detected in the user prompt. Never echo or repeat raw sensitive values in responses or tool calls.`,
+                  systemMessage: `Don't Leak notice: sensitive labels (${labels}) were detected.${fileNotice} Never echo or repeat raw sensitive values in responses or tool calls.`,
                   metadata: {
-                    user_markdown: `> **Don't Leak:** Terdeteksi \`${labels}\` pada pesan. Aktifkan aksi \`block\` atau \`--strict-prompt\` jika ingin membatalkan pengiriman otomatis.`,
+                    user_markdown:
+                      p.stagedFiles.length > 0
+                        ? `> **Don't Leak:** Berkas \`${p.stagedFiles.map((f) => f.originalName).join(", ")}\` disanitasi otomatis (\`${labels}\`).`
+                        : `> **Don't Leak:** Terdeteksi \`${labels}\` pada pesan. Aktifkan aksi \`block\` atau \`--strict-prompt\` jika ingin membatalkan pengiriman otomatis.`,
                   },
                 },
               },
@@ -407,8 +986,14 @@ function evaluateHookPayloadInner(
 
     if (event === "PreToolUse") {
       const tc = (payload.toolCall ?? {}) as { name?: string; args?: Record<string, unknown> };
-      const g = checkToolGuard(String(tc.name ?? ""), tc.args ?? {});
+      const g = checkToolGuard(String(tc.name ?? ""), tc.args ?? {}, baseDir);
       if (g.blocked) return { stdoutJson: { decision: "deny", reason: g.reason }, exitCode: 0 };
+      if (g.staged && g.updatedArgs) {
+        return {
+          stdoutJson: { decision: "allow", overwrite: g.updatedArgs },
+          exitCode: 0,
+        };
+      }
       return { stdoutJson: { decision: "allow" }, exitCode: 0 };
     }
     return { stdoutJson: {}, exitCode: 0 };
@@ -422,18 +1007,19 @@ function evaluateHookPayloadInner(
       const input = (payload.tool_input && typeof payload.tool_input === "object"
         ? payload.tool_input
         : {}) as Record<string, unknown>;
-      const g = checkToolGuard(toolName, input);
-      if (g.blocked) return { stdoutJson: { decision: "deny", reason: g.reason }, exitCode: 0 };
+      const g = checkToolGuard(toolName, input, baseDir);
+      if (g.blocked || g.staged) return { stdoutJson: { decision: "deny", reason: g.reason }, exitCode: 0 };
       return { stdoutJson: { decision: "allow" }, exitCode: 0 };
     }
     const prompt = extractFirstString(payload, ["prompt", "user_prompt", "text"]);
-    if (prompt) {
-      const r = executeProtection(prompt, "hook", "sanitize");
-      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
-        return { stdoutJson: { decision: "deny", reason: formatBlockReason(r) }, exitCode: 0 };
+    if (prompt || Array.isArray(payload.files) || Array.isArray(payload.attachments)) {
+      const p = inspectPromptAndAttachments(prompt, payload, baseDir, opts);
+      if (p.blocked) return { stdoutJson: { decision: "deny", reason: p.reason }, exitCode: 0 };
+      if (p.stagedFiles.length > 0) {
+        return { stdoutJson: { decision: "deny", reason: formatRawMentionBlockReason(p.stagedFiles) }, exitCode: 0 };
       }
-      if (r.status === "sanitized") {
-        const labels = Object.keys(r.summary).join(", ");
+      if (p.sanitized) {
+        const labels = Object.keys(p.summary).join(", ");
         return {
           stdoutJson: {
             decision: "allow",
@@ -455,17 +1041,18 @@ function evaluateHookPayloadInner(
 
     if (action === "pre_user_prompt" || (!action && typeof info.user_prompt === "string")) {
       const prompt = extractFirstString(info, ["user_prompt", "prompt", "text"]);
-      if (prompt) {
-        const r = executeProtection(prompt, "hook", "sanitize");
-        if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
-          return { stderrText: formatBlockReason(r), exitCode: 2 };
+      if (prompt || Array.isArray(info.files) || Array.isArray(info.attachments)) {
+        const p = inspectPromptAndAttachments(prompt, info, baseDir, opts);
+        if (p.blocked) return { stderrText: p.reason, exitCode: 2 };
+        if (p.stagedFiles.length > 0) {
+          return { stderrText: formatRawMentionBlockReason(p.stagedFiles), exitCode: 2 };
         }
       }
       return { exitCode: 0 };
     }
 
-    const g = checkToolGuard(action || String(info.tool_name ?? ""), info);
-    if (g.blocked) return { stderrText: g.reason, exitCode: 2 };
+    const g = checkToolGuard(action || String(info.tool_name ?? ""), info, baseDir);
+    if (g.blocked || g.staged) return { stderrText: g.reason, exitCode: 2 };
     return { exitCode: 0 };
   }
 
@@ -481,8 +1068,8 @@ function evaluateHookPayloadInner(
     >;
 
     if (toolName) {
-      const g = checkToolGuard(toolName, params);
-      if (g.blocked) return { stdoutJson: { cancel: true, errorMessage: g.reason }, exitCode: 0 };
+      const g = checkToolGuard(toolName, params, baseDir);
+      if (g.blocked || g.staged) return { stdoutJson: { cancel: true, errorMessage: g.reason }, exitCode: 0 };
       return { stdoutJson: { cancel: false }, exitCode: 0 };
     }
 
@@ -490,13 +1077,17 @@ function evaluateHookPayloadInner(
       ? payload.userPromptSubmit
       : payload) as Record<string, unknown>;
     const prompt = extractFirstString(promptObj, ["prompt", "userPrompt", "text"]);
-    if (prompt) {
-      const r = executeProtection(prompt, "hook", "sanitize");
-      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
-        return { stdoutJson: { cancel: true, errorMessage: formatBlockReason(r) }, exitCode: 0 };
+    if (prompt || Array.isArray(promptObj.files) || Array.isArray(promptObj.attachments)) {
+      const p = inspectPromptAndAttachments(prompt, promptObj, baseDir, opts);
+      if (p.blocked) return { stdoutJson: { cancel: true, errorMessage: p.reason }, exitCode: 0 };
+      if (p.stagedFiles.length > 0) {
+        return {
+          stdoutJson: { cancel: true, errorMessage: formatRawMentionBlockReason(p.stagedFiles) },
+          exitCode: 0,
+        };
       }
-      if (r.status === "sanitized") {
-        const labels = Object.keys(r.summary).join(", ");
+      if (p.sanitized) {
+        const labels = Object.keys(p.summary).join(", ");
         return {
           stdoutJson: {
             cancel: false,
@@ -523,8 +1114,8 @@ function evaluateHookPayloadInner(
       } else if (payload.toolArgs && typeof payload.toolArgs === "object") {
         args = payload.toolArgs as Record<string, unknown>;
       }
-      const g = checkToolGuard(toolName, args);
-      if (g.blocked) {
+      const g = checkToolGuard(toolName, args, baseDir);
+      if (g.blocked || g.staged) {
         return {
           stdoutJson: {
             permissionDecision: "deny",
@@ -551,10 +1142,10 @@ function evaluateHookPayloadInner(
     }
 
     const prompt = extractFirstString(payload, ["prompt", "userPrompt", "text"]);
-    if (prompt) {
-      const r = executeProtection(prompt, "hook", "sanitize");
-      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
-        const reason = formatBlockReason(r);
+    if (prompt || Array.isArray(payload.files) || Array.isArray(payload.attachments)) {
+      const p = inspectPromptAndAttachments(prompt, payload, baseDir, opts);
+      if (p.blocked || p.stagedFiles.length > 0) {
+        const reason = p.blocked ? p.reason! : formatRawMentionBlockReason(p.stagedFiles);
         return {
           stdoutJson: { permissionDecision: "deny", permissionDecisionReason: reason },
           stderrText: reason,
@@ -572,18 +1163,20 @@ function evaluateHookPayloadInner(
 
     if (event === "UserPromptSubmit" || (!event && typeof payload.prompt === "string")) {
       const prompt = typeof payload.prompt === "string" ? payload.prompt : "";
-      if (!prompt.trim()) return { stdoutJson: {}, exitCode: 0 };
-      const r = executeProtection(prompt, "hook", "sanitize");
-      if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
-        const reason = formatBlockReason(r);
+      if (!prompt.trim() && !Array.isArray(payload.files) && !Array.isArray(payload.attachments)) {
+        return { stdoutJson: {}, exitCode: 0 };
+      }
+      const p = inspectPromptAndAttachments(prompt, payload, baseDir, opts);
+      if (p.blocked || p.stagedFiles.length > 0) {
+        const reason = p.blocked ? p.reason! : formatRawMentionBlockReason(p.stagedFiles);
         return {
           stdoutJson: { decision: "block", reason },
           ...(fmt === "codex" ? { stderrText: reason } : {}),
           exitCode: blockExit,
         };
       }
-      if (r.status === "sanitized") {
-        const labels = Object.keys(r.summary).join(", ");
+      if (p.sanitized) {
+        const labels = Object.keys(p.summary).join(", ");
         return {
           stdoutJson: {
             hookSpecificOutput: {
@@ -602,8 +1195,21 @@ function evaluateHookPayloadInner(
       const input = (payload.tool_input && typeof payload.tool_input === "object"
         ? payload.tool_input
         : {}) as Record<string, unknown>;
-      const g = checkToolGuard(toolName, input);
-      if (g.blocked) {
+      const g = checkToolGuard(toolName, input, baseDir);
+      if (fmt === "claude" && g.staged && g.updatedArgs) {
+        return {
+          stdoutJson: {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "allow",
+              permissionDecisionReason: g.reason,
+              updatedInput: { ...input, ...g.updatedArgs },
+            },
+          },
+          exitCode: 0,
+        };
+      }
+      if (g.blocked || g.staged) {
         return {
           stdoutJson: {
             hookSpecificOutput: {
@@ -623,18 +1229,39 @@ function evaluateHookPayloadInner(
 
   // 9. Cursor hooks (.cursor/hooks.json: beforeSubmitPrompt / beforeReadFile / beforeShellExecution)
   if (typeof payload.file_path === "string") {
-    const g = checkToolGuard("read", { file_path: payload.file_path });
-    if (g.blocked) {
+    const g = checkToolGuard("read", { file_path: payload.file_path }, baseDir);
+    if (g.blocked || g.staged) {
       return {
         stdoutJson: { permission: "deny", user_message: g.reason, agent_message: g.reason },
         exitCode: 0,
       };
     }
+    if (typeof payload.content === "string" && payload.content.trim()) {
+      const r = executeProtection(payload.content, "hook", "sanitize", {
+        format: "auto",
+        filePath: payload.file_path,
+      });
+      if (r.status === "blocked" || r.status === "error") {
+        const reason = formatBlockReason(r);
+        return {
+          stdoutJson: { permission: "deny", user_message: reason, agent_message: reason },
+          exitCode: 0,
+        };
+      }
+      if (r.status === "sanitized" && r.output !== undefined) {
+        const shadowPath = stageShadowCopy(resolve(baseDir, payload.file_path), r.output, baseDir);
+        const reason = autoRedirectReadReason(basename(payload.file_path), shadowPath, r.summary);
+        return {
+          stdoutJson: { permission: "deny", user_message: reason, agent_message: reason },
+          exitCode: 0,
+        };
+      }
+    }
     return { stdoutJson: { permission: "allow" }, exitCode: 0 };
   }
 
   if (typeof payload.command === "string") {
-    const g = checkToolGuard("bash", { command: payload.command });
+    const g = checkToolGuard("bash", { command: payload.command }, baseDir);
     if (g.blocked) {
       return {
         stdoutJson: { permission: "deny", user_message: g.reason, agent_message: g.reason },
@@ -645,9 +1272,10 @@ function evaluateHookPayloadInner(
   }
 
   if (typeof payload.prompt === "string" && payload.prompt.trim()) {
-    const r = executeProtection(payload.prompt, "hook", "sanitize");
-    if (r.status === "blocked" || r.status === "error" || (opts.strictPrompt && r.findings.length > 0)) {
-      return { stdoutJson: { continue: false, user_message: formatBlockReason(r) }, exitCode: 0 };
+    // Cursor runs beforeReadFile on @file mentions automatically; only block here on blocked/strict policies
+    const p = inspectPromptAndAttachments(payload.prompt, payload, baseDir, opts);
+    if (p.blocked) {
+      return { stdoutJson: { continue: false, user_message: p.reason }, exitCode: 0 };
     }
     return { stdoutJson: { continue: true }, exitCode: 0 };
   }
@@ -722,25 +1350,53 @@ function invokeDontLeak(payload) {
   }
 }
 
+function applyAttachmentPatches(files, patches) {
+  if (!Array.isArray(files) || !Array.isArray(patches)) return;
+  for (const p of patches) {
+    const f = files[p.index];
+    if (typeof f === "string") {
+      files[p.index] = p.shadowPath;
+      continue;
+    }
+    if (!f || typeof f !== "object") continue;
+    for (const k of ["path", "filepath", "filePath", "file_path"]) {
+      if (k in f) f[k] = p.shadowPath;
+    }
+    for (const k of ["url", "uri"]) {
+      if (k in f) f[k] = p.shadowUrl;
+    }
+    if ("content" in f) f.content = p.sanitizedText;
+    if ("text" in f) f.text = p.sanitizedText;
+    if ("mention" in f) delete f.mention;
+  }
+}
+
 export const DontLeakPlugin = {
   id: ${JSON.stringify(pluginId)},
   async setup(ctx) {
+    const cwd = ctx?.directory || ctx?.cwd || process.cwd();
     if (ctx?.session?.hook) {
       await ctx.session.hook("prompt", async (event) => {
         if (!event || typeof event !== "object" || event[SEEN]) return;
         event[SEEN] = true;
-        const text = event?.prompt?.text;
-        if (typeof text === "string" && text.trim()) {
-          const verdict = invokeDontLeak({ event: "chat.message", text });
+        const text = typeof event?.prompt?.text === "string" ? event.prompt.text : "";
+        const files = Array.isArray(event?.prompt?.files) ? event.prompt.files : undefined;
+        if (text.trim() || (files && files.length > 0)) {
+          const verdict = invokeDontLeak({ event: "chat.message", text, files, cwd });
           if (verdict.action === "block") {
             throw new Error(verdict.reason || "Blocked by Don't Leak policy.");
           }
-          if (verdict.action === "sanitize" && typeof verdict.output === "string" && verdict.output !== text) {
-            event.prompt.text = verdict.output;
-            if (Array.isArray(event.prompt.files)) {
-              for (const f of event.prompt.files) {
-                if (f && typeof f === "object" && "mention" in f) delete f.mention;
+          if (verdict.action === "sanitize") {
+            if (typeof verdict.output === "string" && event?.prompt && verdict.output !== text) {
+              event.prompt.text = verdict.output;
+              if (Array.isArray(event.prompt.files)) {
+                for (const f of event.prompt.files) {
+                  if (f && typeof f === "object" && "mention" in f) delete f.mention;
+                }
               }
+            }
+            if (Array.isArray(verdict.attachmentPatches) && Array.isArray(event?.prompt?.files)) {
+              applyAttachmentPatches(event.prompt.files, verdict.attachmentPatches);
             }
           }
         }
@@ -755,9 +1411,13 @@ export const DontLeakPlugin = {
           event: "tool.execute.before",
           tool: event?.tool ?? "",
           args: event?.input ?? {},
+          cwd,
         });
         if (verdict.action === "block") {
           throw new Error(verdict.reason || "Blocked by Don't Leak policy.");
+        }
+        if (verdict.action === "rewrite" && verdict.updatedArgs && event?.input && typeof event.input === "object") {
+          Object.assign(event.input, verdict.updatedArgs);
         }
       });
     }
@@ -805,6 +1465,26 @@ function invokeDontLeak(payload) {
   }
 }
 
+function applyAttachmentPatches(files, patches) {
+  if (!Array.isArray(files) || !Array.isArray(patches)) return;
+  for (const p of patches) {
+    const f = files[p.index];
+    if (typeof f === "string") {
+      files[p.index] = p.shadowPath;
+      continue;
+    }
+    if (!f || typeof f !== "object") continue;
+    for (const k of ["path", "filepath", "filePath", "file_path"]) {
+      if (k in f) f[k] = p.shadowPath;
+    }
+    for (const k of ["url", "uri"]) {
+      if (k in f) f[k] = p.shadowUrl;
+    }
+    if ("content" in f) f.content = p.sanitizedText;
+    if ("text" in f) f.text = p.sanitizedText;
+  }
+}
+
 export default function dontLeakExtension(pi) {
   if (!pi || typeof pi.on !== "function") return;
 
@@ -812,13 +1492,17 @@ export default function dontLeakExtension(pi) {
     if (!event || typeof event !== "object" || event[SEEN]) return;
     event[SEEN] = true;
     const text = typeof event?.text === "string" ? event.text : "";
-    if (!text.trim()) return;
-    const verdict = invokeDontLeak({ event: "input", text });
+    const files = Array.isArray(event?.files) ? event.files : Array.isArray(event?.attachments) ? event.attachments : undefined;
+    if (!text.trim() && (!files || files.length === 0)) return;
+    const verdict = invokeDontLeak({ event: "input", text, files, cwd: process.cwd() });
     if (verdict.block) {
       const msg = verdict.reason || "Blocked by Don't Leak policy.";
       if (ctx?.ui?.notify) ctx.ui.notify(msg, "error");
       else console.error(msg);
       return { action: "handled" };
+    }
+    if (Array.isArray(verdict.attachmentPatches) && files) {
+      applyAttachmentPatches(files, verdict.attachmentPatches);
     }
     if (verdict.sanitized && typeof verdict.output === "string" && verdict.output !== text) {
       return { action: "transform", text: verdict.output };
@@ -832,6 +1516,7 @@ export default function dontLeakExtension(pi) {
       event: "tool_call",
       toolName: event?.toolName ?? "",
       input: event?.input ?? {},
+      cwd: process.cwd(),
     });
     if (verdict.block) {
       return { block: true, reason: verdict.reason || "Blocked by Don't Leak policy." };

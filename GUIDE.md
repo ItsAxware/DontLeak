@@ -62,8 +62,8 @@ Raw sensitive strings are never written to `audit.db`. Only rule labels, counts,
 Model Context Protocol (MCP) tools are passive by design: an AI assistant only invokes an MCP tool when the model decides to call it. If you paste an API key directly into chat or ask an agent to inspect `.env`, a standalone MCP server cannot intercept that turn unless paired with an active gate.
 
 Don't Leak solves this by combining **active interception** with **MCP**:
-1. **Lifecycle hooks / plugins** inspect user prompts and block direct `.env`, `.pem`, or `id_rsa` reads before tool execution.
-2. When a sensitive file read is blocked, the hook error instructs the agent to call Don't Leak's **`read_sanitized_file` MCP tool**, which reads and redacts the file locally inside Don't Leak before returning safe text to the model.
+1. **Lifecycle hooks / plugins** inspect user prompts, `@file` mentions, file attachments, and `read_file` / shell read calls before execution.
+2. When a local text file, config, or `.pdf`/`.docx`/`.xlsx` document contains PII or secrets, Don't Leak stages a structure-preserving sanitized copy inside `<workspace>/.dont-leak-cache/` (self-ignored by Git) and transparently redirects the agent (`overwrite` / `updatedInput` / plugin rewrite / auto-read directive) without asking the user first, or via **`read_sanitized_file`**.
 3. For custom SDKs or apps without hooks, the **local HTTP proxy** rewrites JSON request payloads in transit before forwarding to OpenAI, Anthropic, or Gemini.
 
 ### How the four layers fit together

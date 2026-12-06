@@ -29,6 +29,7 @@ const IGNORED_DIR_NAMES = new Set([
   ".nuxt",
   ".turbo",
   ".cache",
+  ".dont-leak-cache",
   "coverage",
   "vendor",
   ".venv",
