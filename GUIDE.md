@@ -211,7 +211,7 @@ npx -y dont-leak-mcp setup-hooks
 npx -y dont-leak-mcp setup-hooks --target opencode,omp,antigravity,claude,cursor --global
 ```
 
-Add `--strict-prompt` if you want prompts that contain redactable PII (such as an email address) to be blocked outright on command-hook agents that cannot rewrite prompt text in-place.
+Add `--strict-prompt` if you want prompts that contain redactable PII (such as an email address) to be blocked outright on command-hook agents that cannot rewrite prompt text in-place. Raw secrets pasted into prompts, sensitive UI file attachments, and direct writes of secrets or `.env` modifications are blocked and reported proactively by default across all agents.
 
 #### OpenCode v2
 
@@ -242,7 +242,7 @@ Add `--strict-prompt` if you want prompts that contain redactable PII (such as a
   ```bash
   npx -y dont-leak-mcp setup-hooks --target antigravity --global
   ```
-  Writes `"dont-leak-guard"` (`PreInvocation` and `PreToolUse` for `read_file|view_file|view_file_outline|run_command|grep_search`) into `~/.gemini/config/hooks.json` (or `.agents/hooks.json` per workspace), preserving any other hooks in the file.
+  Writes `"dont-leak-guard"` (`PreInvocation` and `PreToolUse` for `read_file|view_file|view_file_outline|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|grep_search`) into `~/.gemini/config/hooks.json` (or `.agents/hooks.json` per workspace), preserving any other hooks in the file.
 - **Update:** `npx -y dont-leak-mcp@latest update`
 - **Remove:** Delete the `"dont-leak-guard"` key from `.agents/hooks.json` or `~/.gemini/config/hooks.json`.
 
@@ -252,7 +252,7 @@ Add `--strict-prompt` if you want prompts that contain redactable PII (such as a
   ```bash
   npx -y dont-leak-mcp setup-hooks --target claude --global
   ```
-  Merges `UserPromptSubmit` and `PreToolUse` (`Read|Bash|Grep`) command hooks into `~/.claude/settings.json` (or `.claude/settings.json`), keeping all existing Claude settings and non-Don't-Leak hooks intact.
+  Merges `UserPromptSubmit` and `PreToolUse` (`Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Grep`) command hooks into `~/.claude/settings.json` (or `.claude/settings.json`), keeping all existing Claude settings and non-Don't-Leak hooks intact.
 - **Update:** `npx -y dont-leak-mcp@latest update`
 - **Remove:** Remove the `dont-leak-mcp` hook objects from `"hooks"` in `settings.json` and start a new Claude Code session.
 
@@ -272,7 +272,7 @@ Add `--strict-prompt` if you want prompts that contain redactable PII (such as a
   ```bash
   npx -y dont-leak-mcp setup-hooks --target gemini --global
   ```
-  Merges `BeforeAgent` and `BeforeTool` (`read_file|read_many_files|run_shell_command|shell|grep_search`) into `~/.gemini/settings.json` (or `.gemini/settings.json`).
+  Merges `BeforeAgent` and `BeforeTool` (`read_file|read_many_files|write_file|replace|edit|run_shell_command|shell|grep_search`) into `~/.gemini/settings.json` (or `.gemini/settings.json`).
 - **Update:** `npx -y dont-leak-mcp@latest update`
 - **Remove:** Remove `dont-leak-prompt` and `dont-leak-tool` from `"hooks"` in `settings.json`.
 

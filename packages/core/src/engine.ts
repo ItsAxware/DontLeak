@@ -179,7 +179,7 @@ export function detect(
         : rule.pattern;
 
     for (const m of execAll(re, text)) {
-      if (rule.id === "secret.entropy" && m[1] && NON_SECRET_KEY_PREFIX.test(m[1])) continue;
+      if ((rule.id === "secret.entropy" || rule.id === "secret.assignment") && m[1] && NON_SECRET_KEY_PREFIX.test(m[1])) continue;
       let start = m.index ?? 0;
       let value = m[0];
       if (rule.group !== undefined) {

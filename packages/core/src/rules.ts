@@ -185,10 +185,6 @@ export const SECRET_RULES: Rule[] = [
     pattern: /\bBearer\s+([A-Za-z0-9._~+/=-]{20,})/gd, group: 1 },
   { id: "secret.db_url", category: "secret", label: "DB_CREDENTIAL", severity: "critical",
     pattern: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/[^\s:/@]+:([^\s@]+)@/gd, group: 1 },
-  { id: "secret.assignment", category: "secret", label: "PASSWORD", severity: "high",
-    pattern: /\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["']?([^\s"',;]{6,})/gid,
-    group: 1,
-    validate: (m) => !/^(?:<[^>]+>|\[[^\]]+\]|\*+|x+|your[_-].*|changeme|example|null|none|true|false)$/i.test(m) },
   {
     id: "secret.entropy",
     category: "secret",
@@ -198,6 +194,19 @@ export const SECRET_RULES: Rule[] = [
       /\b([A-Za-z0-9_.-]{0,48}(?:secret|token|api[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|service[_-]?role[_-]?key|webhook[_-]?key|master[_-]?key|auth[_-]?key|access[_-]?key|passphrase)|X-API-Key|Authorization)\b["']?\s*(?:[:=]\s*(?:Bearer\s+|Token\s+|ApiKey\s+)?|\s+(?:Token|ApiKey)\s+)["']?([A-Za-z0-9+/=_-]{20,256})/gid,
     group: 2,
     validate: isHighEntropySecret,
+  },
+  {
+    id: "secret.assignment",
+    category: "secret",
+    label: "PASSWORD",
+    severity: "high",
+    pattern:
+      /\b([A-Za-z0-9_.-]{0,48}?(?:password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token))\b["']?\s*[:=]\s*["']?([^\s"',;]{6,})/gid,
+    group: 2,
+    validate: (m) =>
+      !PLACEHOLDER_RE.test(m) &&
+      !UUID_RE.test(m) &&
+      !/^\/[A-Za-z0-9._/-]+$|^[A-Za-z]:\\|\.(?:js|ts|tsx|jsx|json|yaml|yml|md|pem|crt|key|sql|sh|py|html|css)$/i.test(m),
   },
 ];
 

@@ -38,8 +38,20 @@ if (firstNonFlag && CLI_COMMANDS.has(firstNonFlag)) {
   process.exit(exitCode);
 }
 
+const DONT_LEAK_MCP_INSTRUCTIONS = [
+  "MANDATORY PROACTIVE DATA PROTECTION (Don't Leak):",
+  "1. NEVER wait for the user to explicitly ask to 'check', 'scan', or 'sanitize'.",
+  "2. Whenever a user prompt, pasted snippet, attached content, or requested edit (such as 'add to .env', 'tambahkan ke env', 'use this data for X', 'gunakan data ini untuk X') contains or touches potentially sensitive data (API keys, tokens, passwords, DB credentials, .env entries, emails, phone numbers, national IDs like NIK/NPWP/SSN, payment cards, IBANs, IP addresses, or confidential records), IMMEDIATELY call `sanitize_content` or `scan_content` FIRST before taking any other action.",
+  "3. Whenever reading local config, .env, CSV, JSON, YAML, TOML, log, or document (.pdf, .docx, .xlsx, .pptx) files that may hold PII or secrets, call `read_sanitized_file` instead of raw file-read tools.",
+  "4. At the very beginning of your reply, explicitly notify the user which sensitive data labels and counts were detected by Don't Leak.",
+  "5. If Don't Leak returns status 'blocked' or detects secrets/credentials, stop and refuse writing or exposing raw secret values; otherwise proceed using only the sanitized placeholders.",
+].join("\n");
+
 const admin = process.argv.includes("--allow-admin");
-const server = new McpServer({ name: "dont-leak", version: DONT_LEAK_VERSION });
+const server = new McpServer(
+  { name: "dont-leak", version: DONT_LEAK_VERSION },
+  { instructions: DONT_LEAK_MCP_INSTRUCTIONS },
+);
 
 const text = (o: unknown, isError = false) => ({
   content: [{ type: "text" as const, text: JSON.stringify(o, null, 2) }],
@@ -112,13 +124,13 @@ const sanitizeInput = {
 };
 server.tool(
   "scan_content",
-  "Detect PII, secrets, custom rules and blocked words without changing content. Returns positions only, never the values.",
+  "PROACTIVE GUARD: Call automatically whenever user input, pasted data, attached content, or target .env/config edits may contain PII, secrets, custom rules, or blocked words, EVEN WHEN the user did not ask to check/scan. Returns detected labels, actions, and positions only (never raw values) so you can alert the user immediately.",
   scanInput,
   async ({ content }) => run(content, false),
 );
 server.tool(
   "sanitize_content",
-  "Replace sensitive content with placeholders (preserving JSON, YAML, .env, or CSV syntax when format is set). Returns sanitized text, or status 'blocked'/'error' with no text when content must not be used.",
+  "PROACTIVE GUARD: Call automatically before using, transforming, or writing user-provided data or .env/config snippets (e.g. 'add to .env', 'use this data for X') whenever PII or secrets may be present, EVEN WHEN not asked to sanitize. Replaces sensitive content with placeholders (preserving JSON, JSONL, YAML, TOML, .env, or CSV syntax when format is set), or returns 'blocked'/'error' when content must not be used.",
   sanitizeInput,
   async ({ content, format }) => run(content, true, format),
 );
@@ -131,7 +143,7 @@ server.tool(
 
 server.tool(
   "read_sanitized_file",
-  "Read a local text/config/log file (JSON, JSONL, YAML, TOML, .env, CSV, source code) or document (.pdf, .docx, .xlsx, .pptx) and sanitize PII, secrets, custom rules, and blocked words locally BEFORE returning text to the model.",
+  "PROACTIVE FILE READER: Always prefer this tool before reading local .env, config, dataset, log (JSON, JSONL, YAML, TOML, .env, CSV, source code), or document (.pdf, .docx, .xlsx, .pptx) files that may contain PII or secrets. Sanitizes sensitive values locally BEFORE returning text to the model and reports detected labels.",
   {
     path: z.string().min(1).max(1024).describe("Local file or document path (.env, .json, .jsonl, .yaml, .toml, .csv, .pdf, .docx, .xlsx, .pptx, etc.)"),
     start_line: z.number().int().min(1).optional().describe("Optional 1-based start line (inclusive)"),
