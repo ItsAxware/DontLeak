@@ -51,6 +51,29 @@ export function detectStructuredFormat(
       }
     }
   }
+
+  if (trimmed.includes("\n")) {
+    const rawLines = trimmed.split(/\r?\n/);
+    const envActive = rawLines.map((l) => l.trim()).filter((l) => l.length > 0 && !l.startsWith("#"));
+    if (
+      envActive.length >= 2 &&
+      envActive.every((l) => /^(?:export\s+)?[A-Z_][A-Z0-9_]*\s*=/.test(l))
+    ) {
+      return "env";
+    }
+
+    const csvNonEmpty = rawLines.map((l) => l.trim()).filter(Boolean);
+    if (
+      csvNonEmpty.length >= 2 &&
+      /^[A-Za-z_][A-Za-z0-9_ -]*(?:,[A-Za-z_][A-Za-z0-9_ -]*)+$/.test(csvNonEmpty[0]!)
+    ) {
+      const parsedCsv = parseCsvRecords(csvNonEmpty.join("\n"), ",");
+      const colCount = parsedCsv[0]?.length ?? 0;
+      if (parsedCsv.length >= 2 && colCount >= 2 && parsedCsv.every((r) => r.length === colCount)) {
+        return "csv";
+      }
+    }
+  }
   return "text";
 }
 

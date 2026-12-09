@@ -162,6 +162,21 @@ export function runDiagnostics(adminFlag = false): { ok: boolean; checks: Doctor
     detail: `dashboard password ${hasPassword() ? "configured" : "not set"}, mcp admin ${adminFlag ? "on" : "off"}, vault ${vs.initialized ? `${vs.count} tokens` : "off"}, backups ${listBackups().length}`,
   });
 
+  try {
+    const hk = refreshInstalledHooks({ checkOnly: true });
+    const labels = hk.detected.map((d) => `${d.agent}:${d.global ? "global" : "workspace"}`);
+    checks.push({
+      name: "hooks",
+      ok: true,
+      detail:
+        labels.length > 0
+          ? `${labels.length} active (${labels.join(", ")})`
+          : "none detected (run: dont-leak-mcp setup-hooks --global)",
+    });
+  } catch {
+    checks.push({ name: "hooks", ok: true, detail: "skipped (home directory restricted)" });
+  }
+
   return { ok: checks.every((c) => c.ok), checks };
 }
 

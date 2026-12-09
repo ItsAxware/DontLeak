@@ -463,7 +463,7 @@ export function executeProtection(
 
   if (mode === "scan") {
     const r =
-      (opts.format && opts.format !== "text") || opts.filePath
+      opts.format !== "text"
         ? engine.scanStructured(content, opts.format ?? "auto", { filePath: opts.filePath })
         : engine.scan(content);
     if (shouldAudit) audit(source, r);
@@ -498,13 +498,8 @@ export function executeProtection(
       : {}),
   };
 
-  if (opts.format && opts.format !== "text") {
-    const sr = engine.sanitizeStructured(content, opts.format, callOpts);
-    if (shouldAudit) audit(source, sr);
-    return sr;
-  }
-  if (!opts.format && opts.filePath) {
-    const sr = engine.sanitizeStructured(content, "auto", callOpts);
+  if (opts.format !== "text") {
+    const sr = engine.sanitizeStructured(content, opts.format ?? "auto", callOpts);
     if (shouldAudit) audit(source, sr);
     return sr;
   }

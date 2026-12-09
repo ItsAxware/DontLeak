@@ -77,6 +77,9 @@ function sanitizeContentBlocks(blocks: unknown[], state: PayloadScanState): unkn
     } else if (Array.isArray(rec.content)) {
       rec.content = sanitizeContentBlocks(rec.content, state);
     }
+    if (typeof rec.output === "string") {
+      rec.output = sanitizeTextSegment(rec.output, state);
+    }
     return rec;
   });
 }
@@ -107,6 +110,10 @@ export function sanitizeLlmJsonBody(
     next.system = sanitizeTextSegment(next.system, state);
   } else if (Array.isArray(next.system)) {
     next.system = sanitizeContentBlocks(next.system, state);
+  }
+
+  if (typeof next.instructions === "string") {
+    next.instructions = sanitizeTextSegment(next.instructions, state);
   }
 
   if (typeof next.input === "string") {

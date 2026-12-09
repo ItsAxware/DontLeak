@@ -1,4 +1,4 @@
-export const APP_VERSION = "1.3.3";
+export const APP_VERSION = "1.3.4";
 
 export type Action = "warn" | "mask" | "redact" | "block";
 export type Category = "pii" | "secret" | "custom_regex" | "blocked_words";

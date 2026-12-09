@@ -17,7 +17,8 @@ COPY apps ./apps
 RUN pnpm -r build && pnpm --filter dont-leak-mcp --prod deploy /prod
 
 FROM node:22-bookworm-slim AS runner
-LABEL org.opencontainers.image.title="Don't Leak" \
+LABEL io.modelcontextprotocol.server.name="io.github.ItsAxware/dont-leak" \
+      org.opencontainers.image.title="Don't Leak" \
       org.opencontainers.image.description="Local-first PII and secret protection engine, MCP Server, Web Dashboard, and CLI" \
       org.opencontainers.image.source="https://github.com/ItsAxware/DontLeak" \
       org.opencontainers.image.url="https://github.com/ItsAxware/DontLeak" \

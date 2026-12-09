@@ -240,7 +240,8 @@ export function McpAndAccountSection({
           PreInvocation: [{ type: "command", command: "npx -y dont-leak-mcp hook --format antigravity", timeout: 15 }],
           PreToolUse: [
             {
-              matcher: "read_file|view_file|view_file_outline|run_command|grep_search",
+              matcher:
+                "read_file|view_file|view_file_outline|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|grep_search",
               hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format antigravity", timeout: 15 }],
             },
           ],
@@ -255,7 +256,7 @@ export function McpAndAccountSection({
           UserPromptSubmit: [{ hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format claude" }] }],
           PreToolUse: [
             {
-              matcher: "Read|Bash|Grep",
+              matcher: "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Grep",
               hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format claude" }],
             },
           ],
@@ -287,7 +288,7 @@ export function McpAndAccountSection({
           ],
           BeforeTool: [
             {
-              matcher: "read_file|read_many_files|run_shell_command|shell",
+              matcher: "read_file|read_many_files|write_file|replace|edit|run_shell_command|shell|grep_search",
               hooks: [{ name: "dont-leak-tool", type: "command", command: "npx -y dont-leak-mcp hook --format gemini", timeout: 15000 }],
             },
           ],
@@ -301,6 +302,7 @@ export function McpAndAccountSection({
         hooks: {
           pre_user_prompt: [{ command: "npx -y dont-leak-mcp hook --format windsurf", show_output: true }],
           pre_read_code: [{ command: "npx -y dont-leak-mcp hook --format windsurf", show_output: true }],
+          pre_write_code: [{ command: "npx -y dont-leak-mcp hook --format windsurf", show_output: true }],
           pre_run_command: [{ command: "npx -y dont-leak-mcp hook --format windsurf", show_output: true }],
         },
       },
@@ -327,7 +329,7 @@ export function McpAndAccountSection({
       {
         hooks: {
           UserPromptSubmit: [{ hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format codex", timeout: 15 }] }],
-          PreToolUse: [{ matcher: "Bash|Read|read_file|Grep", hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format codex", timeout: 15 }] }],
+          PreToolUse: [{ matcher: "Bash|Read|Write|Edit|read_file|write_file|edit_file|apply_patch|Grep", hooks: [{ type: "command", command: "npx -y dont-leak-mcp hook --format codex", timeout: 15 }] }],
         },
       },
       null,
